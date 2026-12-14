@@ -93,3 +93,20 @@ def test_circuit_breaker_pauses_and_resumes(tmp_store):
     assert any(a["kind"] == "PAUSED" for a in tmp_store.alerts())
     mon.resume()
     assert mon.cycle()["paused"] is None
+
+
+def test_override_beats_model_preset():
+    assert model_config("sweep_bos_tight").stop_fraction == 0.5
+    assert model_config("sweep_bos_tight", stop_fraction=0.25).stop_fraction == 0.25
+
+
+def test_stop_fraction_tightens_stop_but_keeps_target(m15):
+    b = Bundle.from_m15("EURUSD", m15)
+    normal = {s.signal_id: s for s in strategy.run(b, model_config("sweep_bos")).signals}
+    tight = strategy.run(b, model_config("sweep_bos_tight")).signals
+    assert tight
+    for s in tight:
+        n = normal[s.signal_id]
+        assert s.tp == n.tp and s.entry == n.entry
+        assert abs(s.entry - s.sl) == pytest.approx(abs(n.entry - n.sl) / 2, rel=1e-3, abs=2e-5)
+        assert s.rr == pytest.approx(n.rr * 2, rel=0.01)

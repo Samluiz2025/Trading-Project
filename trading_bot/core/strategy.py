@@ -486,6 +486,14 @@ def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h
         tp = entry + cfg.target_rr * risk if buy else entry - cfg.target_rr * risk
         rr = cfg.target_rr
 
+    # tighter stop, same target: the higher-timeframe move is worth more R on a smaller stop
+    if cfg.stop_fraction < 1.0:
+        risk = risk * cfg.stop_fraction
+        sl = entry - risk if buy else entry + risk
+        if cost / risk > cfg.max_cost_fraction:
+            return None
+        rr = abs(tp - entry) / risk
+
     # ── score: ranking/display only ─────────────────────────────────────────
     conf = ["Daily Bias Aligned"]
     score = 20 + 20 + 20                     # bias, sweep, BOS are mandatory

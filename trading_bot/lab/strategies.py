@@ -65,8 +65,10 @@ def _daily_bias_for(frame: pd.DataFrame, b: Bundle) -> np.ndarray:
 
 
 # ── 1. Donchian channel breakout (trend-following) ─────────────────────────
-def donchian(b: Bundle, n: int = 48, rr: float = 2.0, atr_mult: float = 2.0, trend: bool = True) -> list:
-    """H1 close breaks the highest high / lowest low of the previous n hours."""
+def donchian(b: Bundle, n: int = 48, rr: float = 2.0, atr_mult: float = 2.0, trend: bool = True,
+             stop_frac: float = 1.0, model: str = "donchian") -> list:
+    """H1 close breaks the highest high / lowest low of the previous n hours.
+    stop_frac < 1 tightens the stop but keeps the target price (rr x the full ATR stop)."""
     f = b.h1
     c, h, l = f["close"], f["high"], f["low"]
     hh, ll = h.rolling(n).max().shift(1), l.rolling(n).min().shift(1)
@@ -76,11 +78,17 @@ def donchian(b: Bundle, n: int = 48, rr: float = 2.0, atr_mult: float = 2.0, tre
     for k in range(n + 1, len(f)):
         long_ = cv[k] > hhv[k] and cv[k - 1] <= hhv[k - 1]
         short = cv[k] < llv[k] and cv[k - 1] >= llv[k - 1]
+        full = atr_mult * atr[k]
         if long_ and (not trend or bias[k] == 1):
-            out.append(_sig(b.symbol, "BUY", t[k], cv[k], cv[k] - atr_mult * atr[k], rr, "donchian"))
+            out.append(_sig(b.symbol, "BUY", t[k], cv[k], cv[k] - full * stop_frac, rr, model, tp=cv[k] + rr * full))
         elif short and (not trend or bias[k] == -1):
-            out.append(_sig(b.symbol, "SELL", t[k], cv[k], cv[k] + atr_mult * atr[k], rr, "donchian"))
+            out.append(_sig(b.symbol, "SELL", t[k], cv[k], cv[k] + full * stop_frac, rr, model, tp=cv[k] - rr * full))
     return [x for x in out if x]
+
+
+def donchian_tight(b: Bundle, stop_frac: float = 0.25, **kw) -> list:
+    """Donchian breakout with a quarter of the stop and the same target (2R -> 8R)."""
+    return donchian(b, stop_frac=stop_frac, model="donchian_tight", **kw)
 
 
 # ── 2. EMA pullback in a trend ─────────────────────────────────────────────
