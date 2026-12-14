@@ -106,7 +106,7 @@ def _fmt_time(iso: str) -> str:
         return iso
 
 
-_TIER_HEAD = {"A": "🅰 A-SETUP", "B": "🅱 B-SETUP", "WATCH": "👀 WATCH ONLY"}
+_TIER_HEAD = {"A": "🅰 A-SETUP", "B": "🅱 B-SETUP", "T": "📈 TREND-SETUP", "WATCH": "👀 WATCH ONLY"}
 
 
 def signal_text(sig: dict, sizing: dict | None, news: list[dict], news_status: str,
@@ -114,15 +114,20 @@ def signal_text(sig: dict, sizing: dict | None, news: list[dict], news_status: s
     icon = "🟢" if sig["bias"] == "BUY" else "🔴"
     lines = [
         f"<b>{_TIER_HEAD.get(tier, tier)}</b>" + (f" – <i>{_e(evidence)}</i>" if evidence else ""),
-        f"{icon} <b>{_e(sig['symbol'])} {_e(sig['bias'])} LIMIT</b> · score {sig['score']} ({_e(sig['confidence'])})",
+        f"{icon} <b>{_e(sig['symbol'])} {_e(sig['bias'])} {'MARKET' if sig.get('order') == 'market' else 'LIMIT'}</b>"
+        f" · {_e(sig.get('model', ''))} · score {sig['score']}",
         f"Entry <code>{sig['entry']}</code> | SL <code>{sig['sl']}</code> | TP <code>{sig['tp']}</code> (1:{sig['rr']})",
     ]
     if sizing:
         lots = f" → ~{sizing['lots']} lots" if sizing.get("lots") else ""
         note = f" ({_e(sizing['note'])})" if sizing.get("note") else ""
         lines.append(f"Risk ${sizing['risk_amount']:,.0f}{lots}{note}")
-    lines.append(f"Sweep: {_e(sig['sweep_kind'])} @ {sig['sweep_level']:.5g} · BOS {sig['bos_level']:.5g}")
-    lines.append(f"Valid until {_fmt_time(sig['expires_at'])} · {_e(sig['session'])}")
+    if sig.get("sweep_kind"):
+        lines.append(f"Sweep: {_e(sig['sweep_kind'])} @ {sig['sweep_level']:.5g} · BOS {sig['bos_level']:.5g}")
+    if sig.get("order") == "market":
+        lines.append("Enter now at market" + (f" · close by {_fmt_time(sig['exit_by'])}" if sig.get("exit_by") else ""))
+    else:
+        lines.append(f"Valid until {_fmt_time(sig['expires_at'])}" + (f" · {_e(sig['session'])}" if sig.get("session") else ""))
     if news:
         ev = news[0]
         lines.append(f"⚠️ {_e(ev['event'])} ({_e(ev['currency'])}) {ev['minutes_from_now']:+d} min")

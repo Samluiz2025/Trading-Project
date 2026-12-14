@@ -19,8 +19,9 @@ def usd_side(symbol: str, bias: str) -> str:
 def block_reason(sig: dict, open_trades: list[dict], day_r: float, day_signals: int,
                  cfg: RiskConfig, portfolio: bool = True) -> Optional[str]:
     """Return why a new signal must NOT be taken, or None if it is allowed."""
-    sym = sig["symbol"]
-    if any(t["symbol"] == sym for t in open_trades):
+    from .models import slot_of
+    sym, slot = sig["symbol"], slot_of(sig.get("model"))
+    if any(t["symbol"] == sym and slot_of(t.get("model")) == slot for t in open_trades):
         return "symbol already has a trade"
     if not portfolio:
         return None

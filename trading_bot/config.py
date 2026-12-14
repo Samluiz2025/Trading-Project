@@ -46,7 +46,7 @@ class StrategyConfig:
     bos_window_bars: int = 24          # BOS must happen within N M15 bars after the sweep
 
     # Entry / stop / target
-    entry_mode: str = "ob_top"         # ob_top | ob_mid
+    entry_mode: str = "ob_top"         # ob_top | ob_mid | fvg (middle of the displacement's fair-value gap)
     sl_buffer_atr: float = 0.10        # stop goes this many M15 ATRs beyond the sweep extreme
     tp_mode: str = "fixed_rr"          # fixed_rr | structure
     target_rr: float = 3.0             # target for fixed_rr, minimum RR for structure
@@ -68,19 +68,19 @@ class StrategyConfig:
 @dataclass(frozen=True)
 class RiskConfig:
     account_size: float = 10_000.0
-    risk_per_trade_pct: float = 1.0
+    risk_per_trade_pct: float = 0.5     # worst gold backtest stretch (A+T) was ~16R -> ~8% at 0.5%
     max_open_trades: int = 3
     max_usd_majors_same_side: int = 2
     max_daily_loss_r: float = 3.0      # stop taking new signals for the day after -3R realised
     max_signals_per_day: int = 15
-    pause_drawdown_r: float = 12.0     # live circuit breaker: stop new signals after this drawdown (R)
+    pause_drawdown_r: float = 20.0     # live circuit breaker: ~1.3x the worst backtest drawdown (A+T)
     max_trade_signals_per_day: int = 2 # A/B setups per day (watch-only alerts are not limited)
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     source: str = "auto"               # auto | yfinance | binance | mt5 | csv | mock
-    models: tuple = ("SWEEP_BOS", "SWEEP_BOS_WIDE")  # first = A-setups, others = B-setups (core/models.py)
+    models: tuple = ("SWEEP_BOS", "SWEEP_BOS_WIDE", "DONCHIAN")  # tiers A, B, T (core/models.py)
     trade_symbols: tuple = ("XAUUSD",) # symbols with a validated edge; everything else is watch-only
     watch_alerts: bool = True          # send Telegram alerts for watch-only setups too
     symbols: tuple = ()                # empty = universe

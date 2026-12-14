@@ -25,7 +25,8 @@ def row(state: EngineState, active: Optional[dict], source: str, stale: bool = F
         status, stalk = "VALID_TRADE", "valid"
         score = int(active.get("score", 0))
         tier = active.get("tier", "A")
-        label = {"A": "A-setup", "B": "B-setup", "WATCH": "WATCH ONLY (not validated – paper)"}.get(tier, tier)
+        label = {"A": "A-setup", "B": "B-setup", "T": "Trend-setup",
+                 "WATCH": "WATCH ONLY (not validated – paper)"}.get(tier, tier)
         msg = (f"{label}: {active['status']} {active['bias']} – {active.get('entry')} / SL {active.get('sl')}"
                f" / TP {active.get('tp')}")
     else:

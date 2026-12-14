@@ -32,7 +32,7 @@ def main(argv=None) -> int:
     ap.add_argument("--universe", default=None, help="all | watchlist | forex | metals | indices | crypto")
     ap.add_argument("--source", default=None, help="auto | yfinance | binance | mt5 | csv | mock")
     ap.add_argument("--once", action="store_true", help="run one cycle and exit")
-    ap.add_argument("--models", nargs="*", default=None, help="sweep_bos london_judas ny_reversal sweep_bos_discount")
+    ap.add_argument("--models", nargs="*", default=None, help="sweep_bos sweep_bos_wide donchian ny_reversal london_judas sweep_bos_fvg sweep_bos_discount")
     ap.add_argument("--resume", action="store_true", help="clear the drawdown pause and exit")
     ap.add_argument("--poll-seconds", type=int, default=None, help=argparse.SUPPRESS)  # accepted for old scripts
     ap.add_argument("-v", "--verbose", action="store_true")
@@ -70,7 +70,7 @@ def main(argv=None) -> int:
     log.info("Telegram alerts: %s", "ENABLED" if alert_system.telegram_enabled()
              else "DISABLED (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
     log.info("Source: %s | symbols: %d | models: %s | risk %.2f%% of %.0f | pause at -%.0fR", rt.source,
-             len(mon.symbols), ",".join(m.model for m in mon.models), s.risk.risk_per_trade_pct,
+             len(mon.symbols), ",".join(mon.model_names), s.risk.risk_per_trade_pct,
              s.risk.account_size, s.risk.pause_drawdown_r)
 
     if a.mode == "single":

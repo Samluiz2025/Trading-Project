@@ -26,7 +26,7 @@ from . import dashboard, strategy
 from .data_fetcher import MarketData
 from .instrument_universe import get_instrument_universe, normalize_instrument_symbol
 from .lifecycle import OPEN_STATES, advance, bars_from_frame, new_trade
-from .models import TIER_EVIDENCE, model_config
+from .models import MODEL_TIER, TIER_EVIDENCE, is_lab_model, lab_signals, model_config
 from .news import NewsCalendar
 from .performance_tracker import compute_performance
 from .risk import block_reason, position_size
@@ -53,7 +53,10 @@ class MarketMonitor:
         self.data = data or MarketData(self.symbols, rt.source, rt.history_days_m15, rt.history_days_h1,
                                        rt.stale_after_minutes, clock=self.clock)
         self.news = news or NewsCalendar()
-        self.models = [model_config(m, settings.strategy) for m in (rt.models or ("sweep_bos",))]
+        names = [m.lower() for m in (rt.models or ("sweep_bos",))]
+        self.models = [model_config(m, settings.strategy) for m in names if not is_lab_model(m)]
+        self.lab_models = [m for m in names if is_lab_model(m)]
+        self.model_names = names
         self.trade_symbols = {normalize_instrument_symbol(x) for x in rt.trade_symbols}
         self._running = False
 
@@ -88,23 +91,28 @@ class MarketMonitor:
                 continue
             states = [strategy.run(b, cfg) for cfg in self.models]
             active = next((t for t in all_open if t["symbol"] == sym), None)
-            rows.append(dashboard.row(states[0], active, self.data.source, b.is_stale, b.is_mock))
+            rows.append(dashboard.row(states[0] if states else strategy.run(b, self.s.strategy), active,
+                                      self.data.source, b.is_stale, b.is_mock))
             if b.is_stale:
                 stale.append(sym)
                 continue
             last_close = b.m15["close_time"].iloc[-1]
             seen = set()
-            for i, st in enumerate(states):
-                for sig in st.signals:
-                    # only the candle that just closed (or one missed cycle) counts as new
-                    if (pd.Timestamp(sig.signal_time) >= last_close - M15 and sig.signal_id not in seen
-                            and not self.store.has_trade(sig.signal_id)):
-                        seen.add(sig.signal_id)
-                        d = sig.to_dict()
-                        d["tier"] = ("WATCH" if sym not in self.trade_symbols else ("A" if i == 0 else "B"))
-                        new_sigs.append((d, b))
+            candidates = [s.to_dict() for st in states for s in st.signals]
+            for name in self.lab_models:
+                candidates += lab_signals(name, b)
+            for d in candidates:
+                # only the candle that just closed (or one missed cycle) counts as new
+                if (pd.Timestamp(d["signal_time"]) >= last_close - M15 and d["signal_id"] not in seen
+                        and not self.store.has_trade(d["signal_id"])):
+                    seen.add(d["signal_id"])
+                    model = d.get("model", "sweep_bos")
+                    first = self.model_names[0] if self.model_names else "sweep_bos"
+                    tier = MODEL_TIER.get(model, "A" if model == first else "B")
+                    d["tier"] = "WATCH" if sym not in self.trade_symbols else tier
+                    new_sigs.append((d, b))
 
-        order = {"A": 0, "B": 1, "WATCH": 2}
+        order = {"A": 0, "T": 1, "B": 2, "WATCH": 3}
         for sig, b in sorted(new_sigs, key=lambda x: (order[x[0]["tier"]], -x[0]["score"])):
             tradeable = sig["tier"] != "WATCH"
             reason = None
@@ -152,7 +160,7 @@ class MarketMonitor:
                   "open_trades": len(open_trades), "open_watch": len(open_watch),
                   "day_r": round(day_r, 2), "alerts_delivered": delivered,
                   "telegram": alerts.telegram_enabled(), "news": self.news.status(now.to_pydatetime()),
-                  "paused": paused, "models": [m.model for m in self.models]}
+                  "paused": paused, "models": self.model_names}
         self.store.set("health", health)
         logger.info("Cycle done in %.1fs | %d symbols | %d new signals | %d open | stale: %s",
                     health["cycle_seconds"], len(rows), len(new_sigs), len(open_trades), ",".join(stale) or "-")

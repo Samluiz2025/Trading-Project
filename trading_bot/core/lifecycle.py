@@ -8,6 +8,11 @@ backtester and the live outcome tracker so both count trades identically.
   FILLED   --stop-->                          LOSS  (or BE if the stop was moved to entry)
   FILLED   --target-->                        WIN
 
+Order types: "limit" (default, fills when price trades at the entry) or "market"
+(fills at the open of the first candle after the signal). An optional
+`exit_by` (ISO time) closes a filled trade at that candle's close – used by
+intraday strategies that must be flat by the end of the session.
+
 Conservative rules on 15-minute candles:
   * on the candle that fills the order only the stop is checked (we cannot
     know whether the high came before or after the fill)
@@ -62,6 +67,8 @@ def advance(trade: dict, bars: Iterable[tuple]) -> list[dict]:
     cost = float(trade.get("cost") or 0.0)
     expires_ns = pd.Timestamp(trade["expires_at"]).value
     sig_ns = pd.Timestamp(trade["signal_time"]).value
+    exit_by_ns = pd.Timestamp(trade["exit_by"]).value if trade.get("exit_by") else None
+    market = trade.get("order") == "market"
 
     for open_ns, close_ns, o, h, l, c in bars:
         if open_ns < sig_ns or (trade["last_bar_ns"] is not None and close_ns <= trade["last_bar_ns"]):
@@ -77,9 +84,9 @@ def advance(trade: dict, bars: Iterable[tuple]) -> list[dict]:
                 trade["exit_time"] = _ts(open_ns)
                 events.append({"type": "EXPIRED", "time": _ts(open_ns)})
                 break
-            touched = l <= entry if buy else h >= entry
+            touched = market or (l <= entry if buy else h >= entry)
             if touched:
-                fill = min(entry, o) if buy else max(entry, o)
+                fill = o if market else (min(entry, o) if buy else max(entry, o))
                 trade.update(status="FILLED", fill_time=_ts(close_ns), fill_price=float(fill))
                 events.append({"type": "FILLED", "time": _ts(close_ns), "price": float(fill)})
                 stop_hit = l <= trade["sl_current"] if buy else h >= trade["sl_current"]
@@ -105,6 +112,11 @@ def advance(trade: dict, bars: Iterable[tuple]) -> list[dict]:
             break
         if tp_hit:
             _close(trade, "WIN", tp, close_ns, risk, cost, buy, events)
+            break
+        if exit_by_ns is not None and close_ns >= exit_by_ns:
+            r_now = ((c - float(trade["fill_price"])) if buy else (float(trade["fill_price"]) - c)) / risk
+            _close(trade, "WIN" if r_now - cost / risk > 0 else "LOSS", c, close_ns, risk, cost, buy, events)
+            trade["exit_reason"] = "time"
             break
         best = (h - entry) if buy else (entry - l)
         for m in (1, 2):
