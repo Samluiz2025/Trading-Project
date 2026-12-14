@@ -1,101 +1,76 @@
-"""
-performance_tracker.py – Win rate, profit factor, streaks, per-pair & per-strategy breakdown
-"""
+"""performance_tracker.py – live performance from the trade store, in R, net of costs."""
 from __future__ import annotations
+
 from collections import defaultdict
 
+from .lifecycle import outcome_label
 
-def _outcome(e: dict) -> str:
-    """Return normalised outcome from either the outcome or result field."""
-    v = str(e.get("outcome") or e.get("result") or "").upper()
-    return v if v in ("WIN", "LOSS", "OPEN", "ARCHIVED") else "OPEN"
+_CLOSED = ("WIN", "LOSS", "BE")
 
 
-def compute_performance(entries: list[dict]) -> dict:
-    closed = [e for e in entries if _outcome(e) in ("WIN", "LOSS")]
-    wins   = [e for e in closed if _outcome(e) == "WIN"]
-    losses = [e for e in closed if _outcome(e) == "LOSS"]
-    open_t = [e for e in entries if _outcome(e) == "OPEN"]
+def _r(t: dict) -> float:
+    v = t.get("r_net")
+    if v is None:
+        v = t.get("rr_achieved")
+    try:
+        return float(v) if v is not None else (float(t.get("rr") or 0) if t.get("status") == "WIN" else -1.0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    total   = len(closed)
-    win_pct = round(len(wins) / total * 100, 1) if total else 0
 
-    avg_rr_win  = round(sum(e.get("rr", 0) for e in wins)   / len(wins),  2) if wins   else 0
-    avg_rr_loss = round(sum(e.get("rr", 0) for e in losses) / len(losses), 2) if losses else 0
-    profit_factor = round(
-        (len(wins) * avg_rr_win) / max(len(losses) * 1, 1), 2
-    ) if losses else float("inf")
-
-    # Current win streak
+def compute_performance(trades: list[dict]) -> dict:
+    closed = [t for t in trades if t.get("status") in _CLOSED]
+    open_t = [t for t in trades if t.get("status") in ("PENDING", "FILLED")]
+    rs = [_r(t) for t in closed]
+    wins = [x for x in rs if x > 0]
+    losses = [x for x in rs if x < 0]
     streak = 0
-    for e in reversed(closed):
-        if e["outcome"] == "WIN":
+    for x in reversed(rs):
+        if x > 0:
             streak += 1
         else:
             break
-
+    peak = eq = dd = 0.0
+    for x in rs:
+        eq += x
+        peak = max(peak, eq)
+        dd = min(dd, eq - peak)
     return {
-        "total_trades":   total,
-        "wins":           len(wins),
-        "losses":         len(losses),
-        "open":           len(open_t),
-        "win_rate_pct":   win_pct,
-        "avg_rr_win":     avg_rr_win,
-        "profit_factor":  profit_factor,
+        "total_trades": len(closed),
+        "wins": len(wins),
+        "losses": len(losses),
+        "open": len(open_t),
+        "cancelled": sum(1 for t in trades if t.get("status") in ("EXPIRED", "MISSED")),
+        "win_rate_pct": round(100 * len(wins) / len(closed), 1) if closed else 0,
+        "avg_rr_win": round(sum(wins) / len(wins), 2) if wins else 0,
+        "expectancy_r": round(sum(rs) / len(rs), 3) if rs else 0,
+        "total_r": round(sum(rs), 2),
+        # None (not infinity) when there are no losses – infinity broke the JSON response
+        "profit_factor": round(sum(wins) / -sum(losses), 2) if losses else None,
+        "max_drawdown_r": round(dd, 2),
         "current_streak": streak,
-        "per_pair":       _per_pair(closed),
-        "per_strategy":   _per_strategy(closed),
-        "per_session":    _per_session(closed),
-        "recent_trades":  _recent(closed, 20),
+        "per_pair": _bucket(closed, "symbol"),
+        "per_strategy": _bucket(closed, "strategy"),
+        "per_session": _bucket(closed, "session"),
+        "recent_trades": [_row(t) for t in closed[-20:]],
     }
 
 
-def _bucket(entries: list[dict], key: str) -> dict:
-    buckets: dict[str, list[dict]] = defaultdict(list)
-    for e in entries:
-        buckets[str(e.get(key) or "Unknown")].append(e)
-    result = {}
-    for label, trades in sorted(buckets.items()):
-        w = sum(1 for t in trades if _outcome(t) == "WIN")
-        l = sum(1 for t in trades if _outcome(t) == "LOSS")
-        total = w + l
-        win_rr = sum(
-            float(t.get("rr_achieved") or t.get("rr") or t.get("target_rr") or 0)
-            for t in trades if _outcome(t) == "WIN"
-        )
-        result[label] = {
-            "trades":      total,
-            "wins":        w,
-            "losses":      l,
-            "win_rate_pct": round(w / total * 100, 1) if total else 0,
-            "avg_rr":      round(win_rr / w, 2) if w else 0,
-        }
-    return result
+def _bucket(closed: list[dict], key: str) -> dict:
+    groups: dict[str, list[dict]] = defaultdict(list)
+    for t in closed:
+        groups[str(t.get(key) or "SMC Sweep + BOS")].append(t)
+    out = {}
+    for k, ts in sorted(groups.items()):
+        rs = [_r(t) for t in ts]
+        w = sum(1 for x in rs if x > 0)
+        out[k] = {"trades": len(ts), "wins": w, "losses": sum(1 for x in rs if x < 0),
+                  "win_rate_pct": round(100 * w / len(ts), 1), "total_r": round(sum(rs), 2),
+                  "avg_rr": round(sum(x for x in rs if x > 0) / w, 2) if w else 0}
+    return out
 
 
-def _per_pair(closed: list[dict]) -> dict:
-    return _bucket(closed, "symbol")
-
-
-def _per_strategy(closed: list[dict]) -> dict:
-    return _bucket(closed, "strategy")
-
-
-def _per_session(closed: list[dict]) -> dict:
-    return _bucket(closed, "session")
-
-
-def _recent(closed: list[dict], n: int) -> list[dict]:
-    return [
-        {
-            "symbol":    e.get("symbol"),
-            "bias":      e.get("bias"),
-            "outcome":   _outcome(e),
-            "score":     e.get("score") or e.get("quality"),
-            "rr":        e.get("rr") or e.get("target_rr"),
-            "strategy":  e.get("strategy"),
-            "timestamp": e.get("timestamp"),
-            "closed_at": e.get("closed_at"),
-        }
-        for e in closed[-n:]
-    ]
+def _row(t: dict) -> dict:
+    return {"symbol": t.get("symbol"), "bias": t.get("bias"), "outcome": outcome_label(t.get("status", "")),
+            "score": t.get("score"), "rr": t.get("rr"), "rr_achieved": _r(t), "strategy": t.get("strategy"),
+            "timestamp": t.get("signal_time"), "closed_at": t.get("exit_time")}

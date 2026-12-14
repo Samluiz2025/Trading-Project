@@ -1,112 +1,85 @@
 """
-run_bot.py – Entry point for the market scanner
-Usage:
-    python run_bot.py --mode multi --universe all --source auto --poll-seconds 30
+run_bot.py – start the live scanner.
+
+  python run_bot.py                                  # all symbols, scans after every M15 close
+  python run_bot.py --symbols EURUSD GBPUSD XAUUSD   # only these
+  python run_bot.py --universe watchlist --source mt5
+  python run_bot.py --once                           # one scan, then exit (testing)
+  python run_bot.py --mode single --symbol EURUSD    # print the analysis of one symbol
+
+Telegram: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or the *_VALID_* variants).
+Risk: RISK_ACCOUNT_SIZE, RISK_RISK_PER_TRADE_PCT, RISK_MAX_OPEN_TRADES, RISK_MAX_DAILY_LOSS_R.
+Strategy: any StrategyConfig field as STRATEGY_<NAME>, e.g. STRATEGY_TARGET_RR=3.
 """
+from __future__ import annotations
+
 import argparse
+import json
 import logging
 import sys
-import os
-from datetime import datetime, timezone, timedelta
+from dataclasses import replace
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-    handlers=[logging.StreamHandler(sys.stdout)],
-)
-logger = logging.getLogger("run_bot")
-
-# Only log a new journal entry for the same symbol+direction after this window
-JOURNAL_COOLDOWN_H = 4
+from trading_bot.config import Settings
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Trading Intelligence Platform Scanner")
-    parser.add_argument("--mode",         default="multi",  choices=["single","multi"])
-    parser.add_argument("--symbol",       default="GBPUSD")
-    parser.add_argument("--universe",     default="all")
-    parser.add_argument("--source",       default="auto")
-    parser.add_argument("--poll-seconds", type=int, default=30)
-    args = parser.parse_args()
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="SMC scanner")
+    ap.add_argument("--mode", default="multi", choices=["single", "multi"])
+    ap.add_argument("--symbol", default="EURUSD", help="symbol for --mode single")
+    ap.add_argument("--symbols", nargs="*", default=None, help="limit the scan to these symbols")
+    ap.add_argument("--universe", default=None, help="all | watchlist | forex | metals | indices | crypto")
+    ap.add_argument("--source", default=None, help="auto | yfinance | binance | mt5 | csv | mock")
+    ap.add_argument("--once", action="store_true", help="run one cycle and exit")
+    ap.add_argument("--poll-seconds", type=int, default=None, help=argparse.SUPPRESS)  # accepted for old scripts
+    ap.add_argument("-v", "--verbose", action="store_true")
+    a = ap.parse_args(argv)
 
+    logging.basicConfig(level=logging.DEBUG if a.verbose else logging.INFO,
+                        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+                        handlers=[logging.StreamHandler(sys.stdout)])
+    log = logging.getLogger("run_bot")
+    if a.poll_seconds is not None:
+        log.info("--poll-seconds is ignored: the scanner now runs right after each M15 candle closes")
+
+    s = Settings.from_env()
+    rt = s.runtime
+    if a.symbols:
+        rt = replace(rt, symbols=tuple(x.upper() for x in a.symbols))
+    if a.universe:
+        rt = replace(rt, universe=a.universe)
+    if a.source:
+        rt = replace(rt, source=a.source)
+    if a.mode == "single":
+        rt = replace(rt, symbols=(a.symbol.upper(),))
+    s = replace(s, runtime=rt)
+
+    from trading_bot.core import alert_system
     from trading_bot.core.market_monitor import MarketMonitor
-    from trading_bot.core.alert_system   import send_setup_alert
-    from trading_bot.core.journal        import append_journal
 
-    monitor = MarketMonitor(source=args.source, poll_seconds=args.poll_seconds)
+    mon = MarketMonitor(s)
+    log.info("Telegram alerts: %s", "ENABLED" if alert_system.telegram_enabled()
+             else "DISABLED (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
+    log.info("Source: %s | symbols: %d | risk %.2f%% of %.0f", rt.source, len(mon.symbols),
+             s.risk.risk_per_trade_pct, s.risk.account_size)
 
-    # Seed _journal_last from journal file so cooldown survives restarts
-    from trading_bot.core.journal import load_journal as _load_j
-    _journal_last: dict[str, datetime] = {}
-    _now = datetime.now(timezone.utc)
-    _cutoff = _now - timedelta(hours=JOURNAL_COOLDOWN_H)
-    for _e in _load_j():
-        _sym  = _e.get("symbol", "")
-        _bias = str(_e.get("bias", "")).upper()
-        _ts_raw = _e.get("timestamp") or _e.get("logged_at", "")
-        try:
-            _ts = datetime.fromisoformat(str(_ts_raw).replace("Z", "+00:00"))
-            if _ts.tzinfo is None:
-                _ts = _ts.replace(tzinfo=timezone.utc)
-            if _ts > _cutoff:
-                key = f"{_sym}_{_bias}"
-                # Keep the most recent log time per key
-                if key not in _journal_last or _ts > _journal_last[key]:
-                    _journal_last[key] = _ts
-        except Exception:
-            pass
-    logger.info("Journal cooldown seeded: %d active keys from file", len(_journal_last))
-
-    def _journal_ok(symbol: str, bias: str) -> bool:
-        key  = f"{symbol}_{bias}"
-        last = _journal_last.get(key)
-        if last and datetime.now(timezone.utc) - last < timedelta(hours=JOURNAL_COOLDOWN_H):
-            return False
-        _journal_last[key] = datetime.now(timezone.utc)
-        return True
-
-    def on_setup(result):
-        send_setup_alert(result)
-        if _journal_ok(result.symbol, result.bias):
-            append_journal({
-                "symbol":            result.symbol,
-                "bias":              result.bias,
-                "entry":             result.entry,
-                "sl":                result.sl,
-                "tp":                result.tp,
-                "rr":                result.rr,
-                "score":             result.quality_score,
-                "confidence":        result.confidence,
-                "confluences":       result.confluences,
-                "timestamp":         result.timestamp,
-                "outcome":           "OPEN",
-                "strategy":          "Sweep Reversal",
-                "forward_test_mode": os.getenv("FORWARD_TEST_MODE", "false").lower() == "true",
-                "forward_test_name": os.getenv("FORWARD_TEST_NAME", ""),
-                "session":           result.session,
-                "daily_bias":        result.daily_bias,
-                "adx":               result.adx,
-                "rsi":               result.rsi,
-            })
-            logger.info("Journal: logged %s %s (score=%d)", result.symbol, result.bias, result.quality_score)
-
-    monitor.on_valid_setup(on_setup)
-
-    token   = os.getenv("TELEGRAM_VALID_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
-    chat_id = os.getenv("TELEGRAM_VALID_CHAT_ID")   or os.getenv("TELEGRAM_CHAT_ID", "")
-    if token and chat_id:
-        logger.info("Telegram alerts: ENABLED")
-    else:
-        logger.info("Telegram alerts: DISABLED (set TELEGRAM_VALID_BOT_TOKEN + TELEGRAM_VALID_CHAT_ID)")
-
-    logger.info("Scanner started | Source: %s | Poll: %ds", args.source, args.poll_seconds)
-
-    if args.mode == "single":
-        result = monitor.scan_symbol(args.symbol.upper())
-        logger.info("Result: %s", result.to_dict())
-    else:
-        monitor.run()
+    if a.mode == "single":
+        from trading_bot.core import strategy
+        mon.data.refresh()
+        b = mon.data.bundle(a.symbol.upper())
+        if b is None:
+            log.error("No data for %s: %s", a.symbol, mon.data.errors)
+            return 1
+        st = strategy.run(b, s.strategy)
+        out = {k: v for k, v in st.__dict__.items() if k != "signals"}
+        out["recent_signals"] = [x.to_dict() for x in st.signals[-3:]]
+        print(json.dumps(out, indent=2, default=str))
+        return 0
+    if a.once:
+        print(json.dumps(mon.cycle(), indent=2, default=str))
+        return 0
+    mon.run()
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

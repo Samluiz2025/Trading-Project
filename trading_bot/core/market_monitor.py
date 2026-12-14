@@ -1,265 +1,178 @@
 """
-market_monitor.py
-─────────────────────────────────────────────────────────────────────────────
-Scans all approved symbols, filters by quality score, dispatches alerts,
-and periodically resolves open journal entries to WIN/LOSS.
+market_monitor.py – the live scanner loop.
 
-Alert pipeline per scan cycle:
-  1. scan_symbol()  → strategy analysis + state tracking (no callbacks here)
-  2. scan_all()     → collect all ready-to-alert results
-  3. _dedup()       → correlation dedup: max 2 USD-majors, max 1 index/crypto
-                       per bias direction; all crosses kept
-  4. _session_ok()  → suppress score 70-79 setups outside London/NY session
-  5. Fire callbacks + LTF for the final clean set (typically 3-6 per cycle)
-─────────────────────────────────────────────────────────────────────────────
+Every cycle runs right after an M15 candle closes:
+  1. refresh data (batched, incremental, closed candles only)
+  2. advance open orders/trades with the shared lifecycle → fills, wins, losses
+  3. run the strategy on every symbol; a NEW signal is one whose BOS candle is
+     the candle that just closed (so a restart never re-sends old signals)
+  4. apply the risk rules (same code as the backtest) and the news filter
+  5. store, alert (outbox with retries), write the dashboard snapshot + health
+State lives in SQLite, so restarts are safe.
 """
-
 from __future__ import annotations
+
 import logging
 import time
-from datetime import datetime, timezone, date
+from datetime import datetime, timezone
 from typing import Callable, Optional
 
-from .strategy_strict_liquidity import (
-    analyze, APPROVED_SYMBOLS, SetupResult, MAX_DAILY_SETUPS
-)
-from .data_fetcher import fetch_all_timeframes
-from .alert_system import send_invalidation_alert, send_ltf_alert
+import pandas as pd
+
+from ..config import Settings
+from . import alert_system as alerts
+from . import dashboard, strategy
+from .data_fetcher import MarketData
+from .instrument_universe import get_instrument_universe, normalize_instrument_symbol
+from .lifecycle import OPEN_STATES, advance, bars_from_frame, new_trade
+from .news import NewsCalendar
+from .performance_tracker import compute_performance
+from .risk import block_reason, position_size
+from .store import Store
 
 logger = logging.getLogger(__name__)
+M15 = pd.Timedelta(minutes=15)
 
-RESOLVE_EVERY_N_CYCLES = 10
-
-# ── Correlation groups ────────────────────────────────────────────────────────
-# These pairs all express the same macro USD direction — cap at 2 per side
-_USD_MAJORS = {
-    "EURUSD", "GBPUSD", "AUDUSD", "NZDUSD",
-    "USDCAD", "USDCHF", "USDJPY", "XAUUSD",
-}
-# Indices, crypto, commodities — cap at 1 per bias direction
-_INDICES_CRYPTO = {
-    "NAS100", "US100", "SP500", "US30", "GER40", "UK100", "JPN225", "JP225",
-    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "USOIL", "XAGUSD",
-}
-
-
-def _dedup_correlated(results: list[SetupResult]) -> list[SetupResult]:
-    """
-    Reduce correlated setups to target 10-15 quality alerts per day.
-      - USD majors:     max 3 BUY + max 3 SELL (highest score wins)
-      - Indices/crypto: max 2 BUY + max 2 SELL
-      - Cross pairs:    max 5 (all if fewer) — sorted by score
-    Returns list sorted by score descending.
-    """
-    def top(lst, n):
-        return sorted(lst, key=lambda r: r.quality_score, reverse=True)[:n]
-
-    usd_buy  = [r for r in results if r.symbol in _USD_MAJORS and r.bias == "BUY"]
-    usd_sell = [r for r in results if r.symbol in _USD_MAJORS and r.bias == "SELL"]
-    idx_buy  = [r for r in results if r.symbol in _INDICES_CRYPTO and r.bias == "BUY"]
-    idx_sell = [r for r in results if r.symbol in _INDICES_CRYPTO and r.bias == "SELL"]
-    crosses  = [r for r in results
-                if r.symbol not in _USD_MAJORS and r.symbol not in _INDICES_CRYPTO]
-
-    deduped = (top(usd_buy, 3) + top(usd_sell, 3) +
-               top(idx_buy, 2) + top(idx_sell, 2) +
-               top(crosses, 5))
-    return sorted(deduped, key=lambda r: r.quality_score, reverse=True)
-
-
-def _in_active_session() -> bool:
-    """True during London (07–12 UTC) and New York (12–20 UTC) sessions."""
-    h = datetime.now(timezone.utc).hour
-    return 7 <= h < 20
-
-
-# ── Monitor ───────────────────────────────────────────────────────────────────
 
 class MarketMonitor:
-    def __init__(self, source: str = "auto", poll_seconds: int = 30):
-        self.source        = source
-        self.poll_seconds  = poll_seconds
-        self._daily_count  = 0
-        self._daily_date   = date.today()
-        self._callbacks: list[Callable[[SetupResult], None]] = []
-        self._running      = False
-        self._cycle_count  = 0
-        self._prev_status:     dict[str, str] = {}
-        self._prev_bias:       dict[str, str] = {}
-        # Confirmation: require 2 consecutive valid/invalid before acting
-        self._consec_valid:    dict[str, int] = {}
-        self._consec_no_trade: dict[str, int] = {}
+    def __init__(self, settings: Settings, store: Optional[Store] = None, data: Optional[MarketData] = None,
+                 news: Optional[NewsCalendar] = None, clock: Callable[[], pd.Timestamp] | None = None):
+        self.s = settings
+        rt = settings.runtime
+        syms = list(rt.symbols) or get_instrument_universe(rt.universe)
+        self.symbols = [normalize_instrument_symbol(x) for x in syms]
+        self.clock = clock or (lambda: pd.Timestamp.now(tz="UTC"))
+        self.store = store or Store()
+        self.data = data or MarketData(self.symbols, rt.source, rt.history_days_m15, rt.history_days_h1,
+                                       rt.stale_after_minutes, clock=self.clock)
+        self.news = news or NewsCalendar()
+        self._running = False
 
-    def _reset_if_new_day(self):
-        today = date.today()
-        if today != self._daily_date:
-            logger.info("New trading day – resetting daily setup counter.")
-            self._daily_count = 0
-            self._daily_date  = today
+    # ── one cycle ───────────────────────────────────────────────────────────
+    def cycle(self) -> dict:
+        t0 = time.time()
+        now = self.clock()
+        self.data.refresh()
+        if self.s.runtime.news_mode != "off":
+            self.news.refresh(now.to_pydatetime())
+        self._advance_trades()
 
-    def on_valid_setup(self, cb: Callable[[SetupResult], None]):
-        self._callbacks.append(cb)
+        open_trades = self.store.trades(statuses=OPEN_STATES)
+        today = now.strftime("%Y-%m-%d")
+        closed_today = [t for t in self.store.trades(statuses=("WIN", "LOSS", "BE"))
+                        if str(t.get("exit_time", ""))[:10] == today]
+        day_r = sum(float(t.get("r_net") or 0) for t in closed_today)
+        day_signals = sum(1 for t in self.store.trades()
+                          if str(t.get("signal_time", ""))[:10] == today and t.get("status") != "SKIPPED")
+        prices = self.data.latest_prices()
+        rows, stale, new_sigs = [], [], []
 
-    # ── scan_symbol: analysis + state only, NO callbacks ─────────────────────
+        for sym in self.symbols:
+            b = self.data.bundle(sym)
+            if b is None:
+                stale.append(sym)
+                continue
+            st = strategy.run(b, self.s.strategy)
+            active = next((t for t in open_trades if t["symbol"] == sym), None)
+            rows.append(dashboard.row(st, active, self.data.source, b.is_stale, b.is_mock))
+            if b.is_stale:
+                stale.append(sym)
+                continue
+            last_close = b.m15["close_time"].iloc[-1]
+            for sig in st.signals:
+                # only the candle that just closed (or one missed cycle) counts as new
+                if pd.Timestamp(sig.signal_time) >= last_close - M15 and not self.store.has_trade(sig.signal_id):
+                    new_sigs.append((sig.to_dict(), b))
 
-    def scan_symbol(self, symbol: str) -> tuple[SetupResult, bool]:
-        """
-        Returns (result, alert_ready).
-        alert_ready = True when the result is confirmed valid and should
-        be considered for alerting. Callbacks are fired by scan_all() after
-        correlation dedup and session filtering.
-        """
-        self._reset_if_new_day()
-        tfs = fetch_all_timeframes(symbol, self.source)
-
-        is_mock = any(
-            getattr(tfs.get(tf), "attrs", {}).get("is_mock", False)
-            for tf in ("daily", "h1")
-        )
-
-        result = analyze(
-            symbol      = symbol,
-            df_daily    = tfs["daily"],
-            df_h4       = tfs["h4"],
-            df_h1       = tfs["h1"],
-            df_m15      = tfs["m15"],
-            daily_count = self._daily_count,
-        )
-
-        prev_status = self._prev_status.get(symbol, "")
-        prev_bias   = self._prev_bias.get(symbol, "")
-        alert_ready = False
-
-        if result.status == "VALID_TRADE":
-            self._consec_valid[symbol]    = self._consec_valid.get(symbol, 0) + 1
-            self._consec_no_trade[symbol] = 0
-
-            if is_mock:
-                logger.warning("MOCK DATA – %s suppressed", symbol)
-            elif self._consec_valid[symbol] < 2:
-                logger.debug("%s valid %d/2 — awaiting confirmation",
-                             symbol, self._consec_valid[symbol])
+        for sig, b in sorted(new_sigs, key=lambda x: -x[0]["score"]):
+            reason = None
+            if b.is_mock:
+                reason = "mock data"
             else:
-                alert_ready = True   # confirmed — hand off to scan_all
+                reason = block_reason(sig, open_trades, day_r, day_signals, self.s.risk)
+            when = datetime.fromisoformat(sig["signal_time"])
+            near = self.news.events_near(sig["symbol"], when, self.s.runtime.news_window_minutes) \
+                if self.s.runtime.news_mode != "off" else []
+            if reason is None and near and self.s.runtime.news_mode == "block":
+                reason = f"news: {near[0]['event']} ({near[0]['currency']})"
+            if reason:
+                self.store.upsert_trade({**sig, "status": "SKIPPED", "skip_reason": reason})
+                logger.info("Signal %s %s skipped: %s", sig["symbol"], sig["bias"], reason)
+                continue
+            trade = new_trade(sig, self.s.strategy.breakeven_at_r)
+            trade["strategy"] = "SMC Sweep + BOS"
+            self.store.upsert_trade(trade)
+            open_trades.append(trade)
+            day_signals += 1
+            sizing = position_size(sig["symbol"], sig["entry"], sig["sl"], self.s.risk.account_size,
+                                   self.s.risk.risk_per_trade_pct, prices)
+            text = alerts.signal_text(sig, sizing, near, self.news.status(now.to_pydatetime()))
+            alerts.queue(self.store, "SIGNAL", text, {**sig, "sizing": sizing}, sig["symbol"],
+                         dedup_key=f"SIGNAL:{sig['signal_id']}")
 
-        else:
-            self._consec_valid[symbol]    = 0
-            self._consec_no_trade[symbol] = self._consec_no_trade.get(symbol, 0) + 1
+        rows.sort(key=lambda r: r["ranking_score"], reverse=True)
+        for i, r in enumerate(rows, 1):
+            r["rank"] = f"#{i}"
+        self.store.set("snapshot", {"symbols": rows, "updated_at": now.isoformat()})
+        delivered = alerts.flush(self.store)
+        health = {"last_cycle_at": now.isoformat(), "cycle_seconds": round(time.time() - t0, 1),
+                  "symbols": len(self.symbols), "evaluated": len(rows), "stale": stale,
+                  "data_errors": self.data.errors, "new_signals": len(new_sigs),
+                  "open_trades": len(open_trades), "day_r": round(day_r, 2), "alerts_delivered": delivered,
+                  "telegram": alerts.telegram_enabled(), "news": self.news.status(now.to_pydatetime())}
+        self.store.set("health", health)
+        logger.info("Cycle done in %.1fs | %d symbols | %d new signals | %d open | stale: %s",
+                    health["cycle_seconds"], len(rows), len(new_sigs), len(open_trades), ",".join(stale) or "-")
+        self._daily_summary(now)
+        return health
 
-            # Invalidation: only after 2 consecutive NO_TRADE
-            if (self._consec_no_trade[symbol] >= 2
-                    and prev_status == "VALID_TRADE"
-                    and not is_mock):
-                send_invalidation_alert(
-                    symbol, prev_bias,
-                    reason=result.message or "conditions no longer met",
-                )
+    def _advance_trades(self) -> None:
+        for t in self.store.trades(statuses=OPEN_STATES):
+            df = self.data.m15.get(t["symbol"])
+            if df is None or df.empty:
+                continue
+            from .timeframes import closed_only
+            df = closed_only(df, self.clock())
+            events = advance(t, bars_from_frame(df[df.index >= pd.Timestamp(t["signal_time"])]))
+            if not events:
+                continue
+            self.store.upsert_trade(t)
+            for ev in events:
+                alerts.queue(self.store, ev["type"], alerts.event_text(t, ev), {"trade": t["signal_id"], **ev},
+                             t["symbol"], dedup_key=f"{ev['type']}:{t['signal_id']}")
 
-        self._prev_status[symbol] = result.status
-        self._prev_bias[symbol]   = result.bias or prev_bias
-        return result, alert_ready
+    def _daily_summary(self, now: pd.Timestamp) -> None:
+        if now.hour != self.s.runtime.daily_summary_hour_utc or now.minute >= 15:
+            return
+        day = now.strftime("%Y-%m-%d")
+        trades = self.store.trades()
+        perf = compute_performance(trades)
+        today = [t for t in trades if str(t.get("exit_time", ""))[:10] == day and t.get("r_net") is not None]
+        r_today = sum(float(t["r_net"]) for t in today)
+        text = (f"📊 <b>Daily summary {day}</b>\nClosed today: {len(today)} ({r_today:+.2f}R)\n"
+                f"Open/pending: {perf['open']}\nAll time: {perf['total_trades']} trades, "
+                f"win rate {perf['win_rate_pct']}%, expectancy {perf['expectancy_r']:+.2f}R, total {perf['total_r']:+.2f}R")
+        alerts.queue(self.store, "SUMMARY", text, {"day": day}, dedup_key=f"SUMMARY:{day}")
+        alerts.flush(self.store)
 
-    # ── _fire: callbacks + LTF for one result ────────────────────────────────
+    # ── scheduler ───────────────────────────────────────────────────────────
+    def next_run(self, now: pd.Timestamp) -> pd.Timestamp:
+        return now.floor("15min") + M15 + pd.Timedelta(seconds=self.s.runtime.candle_close_delay_s)
 
-    def _fire(self, result: SetupResult):
-        self._daily_count += 1
-        for cb in self._callbacks:
-            try:
-                cb(result)
-            except Exception as e:
-                logger.error("Callback error: %s", e)
-
-        try:
-            from .ltf_engine import find_ltf_entry
-            ltf = find_ltf_entry(
-                symbol = result.symbol,
-                bias   = result.bias,
-                htf_tp = result.tp,
-                htf_rr = result.rr,
-                source = self.source,
-            )
-            if ltf.found:
-                send_ltf_alert(ltf)
-        except Exception as e:
-            logger.debug("LTF scan error for %s: %s", result.symbol, e)
-
-    # ── scan_all: scan → dedup → session filter → fire ───────────────────────
-
-    def scan_all(self) -> list[SetupResult]:
-        all_results   = []
-        ready_results = []
-
-        for symbol in APPROVED_SYMBOLS:
-            try:
-                result, alert_ready = self.scan_symbol(symbol)
-                all_results.append(result)
-                if alert_ready:
-                    ready_results.append(result)
-                logger.info("%s → %s | Score: %d | Conf: %s",
-                            symbol, result.status,
-                            result.quality_score, result.confidence)
-            except Exception as e:
-                logger.error("Error scanning %s: %s", symbol, e)
-
-        if not ready_results:
-            return all_results
-
-        # ── Correlation dedup ──────────────────────────────────────────────
-        deduped = _dedup_correlated(ready_results)
-
-        # ── Session filter ─────────────────────────────────────────────────
-        # Score 70-79: London/NY session only
-        # Score 80+:   always alert (elite setup, don't miss it)
-        in_session = _in_active_session()
-        for result in deduped:
-            if result.quality_score >= 80 or in_session:
-                self._fire(result)
-            else:
-                logger.info(
-                    "Off-session suppressed: %s %s score=%d (need 80+ or active session)",
-                    result.symbol, result.bias, result.quality_score,
-                )
-
-        return all_results
-
-    def _run_outcome_resolver(self):
-        try:
-            from .outcome_resolver import resolve_open_outcomes
-            resolved = resolve_open_outcomes(self.source)
-            if resolved:
-                logger.info("Outcome resolver: %d trade(s) closed (WIN/LOSS)", resolved)
-        except Exception as e:
-            logger.warning("Outcome resolver error: %s", e)
-
-    def _run_trade_manager(self):
-        try:
-            from .trade_manager import check_open_trades
-            sent = check_open_trades(self.source)
-            if sent:
-                logger.info("Trade manager: %d management alert(s) sent", sent)
-        except Exception as e:
-            logger.warning("Trade manager error: %s", e)
-
-    def run(self):
+    def run(self) -> None:
         self._running = True
-        logger.info("MarketMonitor started. Poll: %ds | Source: %s",
-                    self.poll_seconds, self.source)
-        self._run_outcome_resolver()
-
+        alerts.queue(self.store, "STARTUP",
+                     f"🤖 Scanner online · {len(self.symbols)} symbols · source {self.data.source}",
+                     {}, dedup_key=f"STARTUP:{self.clock().isoformat()}")
         while self._running:
             try:
-                self.scan_all()
-            except Exception as e:
-                logger.error("Scan cycle error: %s", e)
+                self.cycle()
+            except Exception:
+                logger.exception("Cycle failed – will retry at the next candle")
+            nxt = self.next_run(self.clock())
+            wait = max(5.0, (nxt - self.clock()).total_seconds())
+            logger.info("Next scan at %s (in %.0fs)", nxt.strftime("%H:%M:%S UTC"), wait)
+            time.sleep(wait)
 
-            # Trade management (breakeven / partial close alerts) every cycle
-            self._run_trade_manager()
-
-            self._cycle_count += 1
-            if self._cycle_count % RESOLVE_EVERY_N_CYCLES == 0:
-                self._run_outcome_resolver()
-
-            time.sleep(self.poll_seconds)
-
-    def stop(self):
+    def stop(self) -> None:
         self._running = False

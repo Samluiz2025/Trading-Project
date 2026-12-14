@@ -1,9 +1,9 @@
-fastapi>=0.104.0
-uvicorn[standard]>=0.24.0
-pandas>=2.0.0
-numpy>=1.24.0
-requests>=2.31.0
-yfinance>=0.2.36
-scikit-learn
-joblib
-python-multiparthttpx
+fastapi>=0.110,<1.0
+uvicorn[standard]>=0.29
+pandas>=2.2,<4
+numpy>=1.26,<3
+requests>=2.31
+yfinance>=0.2.54
+tzdata>=2024.1        # time zones on Windows
+# Optional – only for --source mt5 / tools/export_mt5_history.py (Windows):
+# MetaTrader5>=5.0.45
