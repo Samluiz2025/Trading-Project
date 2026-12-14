@@ -11,8 +11,10 @@ import hashlib
 import json
 import logging
 import os
+import random
 import sqlite3
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -67,8 +69,20 @@ class Store:
         self.path = Path(path) if path else DB_PATH
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
-        self._conn().executescript(_SCHEMA)
+        self._retry(lambda: self._conn().executescript(_SCHEMA))
         self._import_legacy_once()
+
+    @staticmethod
+    def _retry(fn, attempts: int = 100):
+        """Some SQLite operations (switching to WAL, creating tables) fail with 'database is
+        locked' instead of waiting when two processes start at the same moment."""
+        for i in range(attempts):
+            try:
+                return fn()
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e) and "busy" not in str(e) or i == attempts - 1:
+                    raise
+                time.sleep(0.05 + random.random() * 0.15)
 
     # ── connection handling ──────────────────────────────────────────────
     def _conn(self) -> sqlite3.Connection:
@@ -76,8 +90,12 @@ class Store:
         if conn is None:
             conn = sqlite3.connect(self.path, timeout=30, isolation_level=None, check_same_thread=False)
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
             conn.execute("PRAGMA busy_timeout=30000")
+
+            def to_wal():
+                if conn.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                    conn.execute("PRAGMA journal_mode=WAL")
+            self._retry(to_wal)
             conn.execute("PRAGMA synchronous=NORMAL")
             self._local.conn = conn
         return conn
