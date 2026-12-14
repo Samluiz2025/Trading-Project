@@ -39,8 +39,19 @@ Every model is a preset of the same engine, so they all share the same candle ha
 | `ny_reversal` | London-session high/low | New York 08–11 | +0.44R |
 | `sweep_bos_discount` | as sweep_bos, buys only in the discount of the 5-day range (sells only in premium) | as sweep_bos | +0.42R |
 | `london_judas` | Asian-range high/low | London 07–10 | +0.10R |
+| `sweep_bos_wide` | as sweep_bos plus Asian/London ranges, no H4 filter | as sweep_bos | +0.43R (its extra trades alone: +0.24R) |
 
-Running several models together made *less* money than `sweep_bos` alone, so the default is one model. To choose models: `--models sweep_bos ny_reversal` or `SCANNER_MODELS=...`.
+Running `ny_reversal` or `london_judas` together with `sweep_bos` made *less* money. The live default is `sweep_bos` + `sweep_bos_wide`, which feed the A and B tiers below. To choose models: `--models ...` or `SCANNER_MODELS=...`.
+
+### Alert tiers
+| Tier | When | What it means |
+|---|---|---|
+| 🅰 A-setup | `sweep_bos` on a validated symbol (`SCANNER_TRADE_SYMBOLS`, default `XAUUSD`) | gold 2023–26: +0.61R/trade |
+| 🅱 B-setup | extra `sweep_bos_wide` signals on a validated symbol | gold 2023–26: +0.24R/trade |
+| 👀 Watch only | any setup on any other symbol | not validated: tracked as a paper trade, not counted in risk or performance |
+
+- At most 2 A/B setups a day (`RISK_MAX_TRADE_SIGNALS_PER_DAY`). Across 35 symbols, watch alerts come to about 5–10 a day; set `SCANNER_WATCH_ALERTS=false` to stop them.
+- **Why not 5 tradeable signals a day?** On every dataset tested, more signals meant losing signals. See [docs/frequency-report-2026-12.md](docs/frequency-report-2026-12.md).
 
 Every number is in `trading_bot/config.py` and can be overridden with environment variables (`STRATEGY_TARGET_RR=2.5`, `RISK_MAX_OPEN_TRADES=2`, ...).
 

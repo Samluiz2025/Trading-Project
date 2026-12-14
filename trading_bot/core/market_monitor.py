@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
@@ -25,11 +26,16 @@ from . import dashboard, strategy
 from .data_fetcher import MarketData
 from .instrument_universe import get_instrument_universe, normalize_instrument_symbol
 from .lifecycle import OPEN_STATES, advance, bars_from_frame, new_trade
-from .models import model_config
+from .models import TIER_EVIDENCE, model_config
 from .news import NewsCalendar
 from .performance_tracker import compute_performance
 from .risk import block_reason, position_size
 from .store import Store
+
+
+def is_trade_tier(t: dict) -> bool:
+    """A/B setups (and trades from before tiers existed) count for risk and performance; WATCH does not."""
+    return t.get("tier", "A") != "WATCH"
 
 logger = logging.getLogger(__name__)
 M15 = pd.Timedelta(minutes=15)
@@ -48,6 +54,7 @@ class MarketMonitor:
                                        rt.stale_after_minutes, clock=self.clock)
         self.news = news or NewsCalendar()
         self.models = [model_config(m, settings.strategy) for m in (rt.models or ("sweep_bos",))]
+        self.trade_symbols = {normalize_instrument_symbol(x) for x in rt.trade_symbols}
         self._running = False
 
     # ── one cycle ───────────────────────────────────────────────────────────
@@ -59,13 +66,17 @@ class MarketMonitor:
             self.news.refresh(now.to_pydatetime())
         self._advance_trades()
 
-        open_trades = self.store.trades(statuses=OPEN_STATES)
+        all_open = self.store.trades(statuses=OPEN_STATES)
+        open_trades = [t for t in all_open if is_trade_tier(t)]          # real trades: risk rules apply
+        open_watch = [t for t in all_open if not is_trade_tier(t)]       # paper-tracked watch setups
         today = now.strftime("%Y-%m-%d")
         closed_today = [t for t in self.store.trades(statuses=("WIN", "LOSS", "BE"))
-                        if str(t.get("exit_time", ""))[:10] == today]
+                        if str(t.get("exit_time", ""))[:10] == today and is_trade_tier(t)]
         day_r = sum(float(t.get("r_net") or 0) for t in closed_today)
         day_signals = sum(1 for t in self.store.trades()
-                          if str(t.get("signal_time", ""))[:10] == today and t.get("status") != "SKIPPED")
+                          if str(t.get("signal_time", ""))[:10] == today and t.get("status") != "SKIPPED"
+                          and is_trade_tier(t))
+        trade_risk = replace(self.s.risk, max_signals_per_day=self.s.risk.max_trade_signals_per_day)
         prices = self.data.latest_prices()
         paused = self._check_pause()
         rows, stale, new_sigs = [], [], []
@@ -76,48 +87,59 @@ class MarketMonitor:
                 stale.append(sym)
                 continue
             states = [strategy.run(b, cfg) for cfg in self.models]
-            active = next((t for t in open_trades if t["symbol"] == sym), None)
+            active = next((t for t in all_open if t["symbol"] == sym), None)
             rows.append(dashboard.row(states[0], active, self.data.source, b.is_stale, b.is_mock))
             if b.is_stale:
                 stale.append(sym)
                 continue
             last_close = b.m15["close_time"].iloc[-1]
             seen = set()
-            for st in states:
+            for i, st in enumerate(states):
                 for sig in st.signals:
                     # only the candle that just closed (or one missed cycle) counts as new
                     if (pd.Timestamp(sig.signal_time) >= last_close - M15 and sig.signal_id not in seen
                             and not self.store.has_trade(sig.signal_id)):
                         seen.add(sig.signal_id)
-                        new_sigs.append((sig.to_dict(), b))
+                        d = sig.to_dict()
+                        d["tier"] = ("WATCH" if sym not in self.trade_symbols else ("A" if i == 0 else "B"))
+                        new_sigs.append((d, b))
 
-        for sig, b in sorted(new_sigs, key=lambda x: -x[0]["score"]):
+        order = {"A": 0, "B": 1, "WATCH": 2}
+        for sig, b in sorted(new_sigs, key=lambda x: (order[x[0]["tier"]], -x[0]["score"])):
+            tradeable = sig["tier"] != "WATCH"
             reason = None
             if b.is_mock:
                 reason = "mock data"
-            elif paused:
+            elif tradeable and paused:
                 reason = f"paused: {paused['reason']}"
-            else:
-                reason = block_reason(sig, open_trades, day_r, day_signals, self.s.risk)
+            elif tradeable:
+                reason = block_reason(sig, open_trades, day_r, day_signals, trade_risk)
+            elif any(t["symbol"] == sig["symbol"] for t in open_watch):
+                reason = "watch setup already tracked for this symbol"
             when = datetime.fromisoformat(sig["signal_time"])
             near = self.news.events_near(sig["symbol"], when, self.s.runtime.news_window_minutes) \
                 if self.s.runtime.news_mode != "off" else []
-            if reason is None and near and self.s.runtime.news_mode == "block":
+            if reason is None and near and tradeable and self.s.runtime.news_mode == "block":
                 reason = f"news: {near[0]['event']} ({near[0]['currency']})"
             if reason:
                 self.store.upsert_trade({**sig, "status": "SKIPPED", "skip_reason": reason})
-                logger.info("Signal %s %s skipped: %s", sig["symbol"], sig["bias"], reason)
+                logger.info("Signal %s %s (%s) skipped: %s", sig["symbol"], sig["bias"], sig["tier"], reason)
                 continue
             trade = new_trade(sig, self.s.strategy.breakeven_at_r)
-            trade["strategy"] = sig.get("model", "sweep_bos")
+            trade["strategy"] = f"{sig['tier']} · {sig.get('model', 'sweep_bos')}"
             self.store.upsert_trade(trade)
-            open_trades.append(trade)
-            day_signals += 1
+            if tradeable:
+                open_trades.append(trade)
+                day_signals += 1
+            else:
+                open_watch.append(trade)
             sizing = position_size(sig["symbol"], sig["entry"], sig["sl"], self.s.risk.account_size,
-                                   self.s.risk.risk_per_trade_pct, prices)
-            text = alerts.signal_text(sig, sizing, near, self.news.status(now.to_pydatetime()))
-            alerts.queue(self.store, "SIGNAL", text, {**sig, "sizing": sizing}, sig["symbol"],
-                         dedup_key=f"SIGNAL:{sig['signal_id']}")
+                                   self.s.risk.risk_per_trade_pct, prices) if tradeable else None
+            text = alerts.signal_text(sig, sizing, near, self.news.status(now.to_pydatetime()),
+                                      tier=sig["tier"], evidence=TIER_EVIDENCE.get(sig["tier"], ""))
+            if tradeable or self.s.runtime.watch_alerts:
+                alerts.queue(self.store, "SIGNAL" if tradeable else "WATCH", text, {**sig, "sizing": sizing},
+                             sig["symbol"], dedup_key=f"SIGNAL:{sig['signal_id']}")
 
         rows.sort(key=lambda r: r["ranking_score"], reverse=True)
         for i, r in enumerate(rows, 1):
@@ -127,7 +149,8 @@ class MarketMonitor:
         health = {"last_cycle_at": now.isoformat(), "cycle_seconds": round(time.time() - t0, 1),
                   "symbols": len(self.symbols), "evaluated": len(rows), "stale": stale,
                   "data_errors": self.data.errors, "new_signals": len(new_sigs),
-                  "open_trades": len(open_trades), "day_r": round(day_r, 2), "alerts_delivered": delivered,
+                  "open_trades": len(open_trades), "open_watch": len(open_watch),
+                  "day_r": round(day_r, 2), "alerts_delivered": delivered,
                   "telegram": alerts.telegram_enabled(), "news": self.news.status(now.to_pydatetime()),
                   "paused": paused, "models": [m.model for m in self.models]}
         self.store.set("health", health)
@@ -146,7 +169,8 @@ class MarketMonitor:
             return current
         since = self.store.get("resume_at", "")
         closed = sorted((t for t in self.store.trades(statuses=("WIN", "LOSS", "BE"))
-                         if str(t.get("exit_time") or "") >= since and t.get("r_net") is not None),
+                         if str(t.get("exit_time") or "") >= since and t.get("r_net") is not None
+                         and is_trade_tier(t)),
                         key=lambda t: t["exit_time"])
         eq = peak = dd = 0.0
         for t in closed:
@@ -179,6 +203,8 @@ class MarketMonitor:
             if not events:
                 continue
             self.store.upsert_trade(t)
+            if not is_trade_tier(t):
+                continue                       # watch setups are tracked silently
             for ev in events:
                 alerts.queue(self.store, ev["type"], alerts.event_text(t, ev), {"trade": t["signal_id"], **ev},
                              t["symbol"], dedup_key=f"{ev['type']}:{t['signal_id']}")
@@ -187,13 +213,26 @@ class MarketMonitor:
         if now.hour != self.s.runtime.daily_summary_hour_utc or now.minute >= 15:
             return
         day = now.strftime("%Y-%m-%d")
-        trades = self.store.trades()
+        week_start = (now - pd.Timedelta(days=now.weekday())).strftime("%Y-%m-%d")
+        all_trades = self.store.trades()
+        trades = [t for t in all_trades if is_trade_tier(t)]
+        watch = [t for t in all_trades if not is_trade_tier(t)]
         perf = compute_performance(trades)
-        today = [t for t in trades if str(t.get("exit_time", ""))[:10] == day and t.get("r_net") is not None]
+        wperf = compute_performance(watch)
+
+        def closed_since(ts, since):
+            return [t for t in ts if str(t.get("exit_time") or "") >= since and t.get("r_net") is not None]
+        today, week = closed_since(trades, day), closed_since(trades, week_start)
         r_today = sum(float(t["r_net"]) for t in today)
-        text = (f"📊 <b>Daily summary {day}</b>\nClosed today: {len(today)} ({r_today:+.2f}R)\n"
-                f"Open/pending: {perf['open']}\nAll time: {perf['total_trades']} trades, "
-                f"win rate {perf['win_rate_pct']}%, expectancy {perf['expectancy_r']:+.2f}R, total {perf['total_r']:+.2f}R")
+        r_week = sum(float(t["r_net"]) for t in week)
+        w_week = closed_since(watch, week_start)
+        text = (f"📊 <b>Daily summary {day}</b>\n"
+                f"A/B trades closed today: {len(today)} ({r_today:+.2f}R) · this week {r_week:+.2f}R\n"
+                f"Open/pending: {perf['open']}\n"
+                f"All time A/B: {perf['total_trades']} trades, win rate {perf['win_rate_pct']}%, "
+                f"{perf['expectancy_r']:+.2f}R/trade, total {perf['total_r']:+.2f}R\n"
+                f"👀 Watch (paper): this week {sum(float(t['r_net']) for t in w_week):+.2f}R; "
+                f"all time {wperf['total_trades']} trades, {wperf['expectancy_r']:+.2f}R/trade")
         alerts.queue(self.store, "SUMMARY", text, {"day": day}, dedup_key=f"SUMMARY:{day}")
         alerts.flush(self.store)
 

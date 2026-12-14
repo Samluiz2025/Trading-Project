@@ -29,6 +29,7 @@ class StrategyConfig:
     # Bias
     min_daily_bars: int = 40          # warm-up before the daily bias is trusted
     require_h4_alignment: bool = True  # H4 EMA20/50 must not point against the daily bias
+    require_bias: bool = True          # False = also take sweeps against / without a daily bias
 
     # Liquidity sweep (H1 swing levels + previous day high/low)
     swing_strength: int = 2            # fractal: bars on each side of a swing point
@@ -61,6 +62,7 @@ class StrategyConfig:
     # Score (ranking / display only – gates above decide validity)
     min_score: int = 0
     model: str = "sweep_bos"           # name used to tag signals and per-model stats
+    base_minutes: int = 15             # entry timeframe of the bundle's base candles (15 = M15, 5 = M5)
 
 
 @dataclass(frozen=True)
@@ -72,12 +74,15 @@ class RiskConfig:
     max_daily_loss_r: float = 3.0      # stop taking new signals for the day after -3R realised
     max_signals_per_day: int = 15
     pause_drawdown_r: float = 12.0     # live circuit breaker: stop new signals after this drawdown (R)
+    max_trade_signals_per_day: int = 2 # A/B setups per day (watch-only alerts are not limited)
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     source: str = "auto"               # auto | yfinance | binance | mt5 | csv | mock
-    models: tuple = ("SWEEP_BOS",)     # strategy models to run live (see core/models.py)
+    models: tuple = ("SWEEP_BOS", "SWEEP_BOS_WIDE")  # first = A-setups, others = B-setups (core/models.py)
+    trade_symbols: tuple = ("XAUUSD",) # symbols with a validated edge; everything else is watch-only
+    watch_alerts: bool = True          # send Telegram alerts for watch-only setups too
     symbols: tuple = ()                # empty = universe
     universe: str = "all"
     candle_close_delay_s: int = 20     # wait after the M15 close so the provider has the final bar
