@@ -140,9 +140,38 @@ Every 3 months it picks the best model and settings on the previous 12 months, t
 | `tools/build_gold_history.py` | XAUUSD 2023–2026 M15 candles from free Dukascopy ticks (~2 GB download, keeps ~6 MB) |
 | `tools/export_mt5_history.py` | Years of M15 history for every symbol from your broker's MT5 (best) |
 | `tools/download_sample_data.py` | 6-month sample, 15 instruments |
+| `tools/download_dukascopy.py` | Years of free M15 history for gold, FX and indices (Dukascopy) |
 
 ### Circuit breaker
 New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 25R, about 1.2× the worst drawdown of the live default tight A+B+T combination in the gold backtest; ≈12.5% of the account at 0.5% risk). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
+
+## Growing the money (prop planner)
+```powershell
+python tools\prop_planner.py --data data\gold                              # NairaTrader-style: +10% before -20%
+python tools\prop_planner.py --data data\gold --max-dd-pct 10 --dd-mode trailing
+```
+It replays the backtest trades of the live setups thousands of times and shows:
+- money per week for each account size and risk level
+- a bad month (1 in 10)
+- the chance of passing or failing a challenge, and how many weeks it takes
+- the monthly payout on a funded account
+
+Gold at 0.5% risk: about **$731 a week per $100k on average**, 81% of 10% challenges passed with none failed (20% static limit). See [docs/prop-plan-2026-12.md](docs/prop-plan-2026-12.md).
+
+**Safety cap:** the scanner refuses to start above 1% risk per trade (`RISK_ALLOW_HIGH_RISK=true` overrides) and warns above 0.75%.
+
+## Forward test
+- **It starts automatically:** the day the scanner first runs is "week 1".
+- **Every Friday's Telegram summary compares your live result with the backtest's normal range**, for example "week 5: +11.8R, normal range −7 to +31R, on track". Only a result *below* the normal range means something needs investigating.
+- **Daily summaries** show this week's R and dollars against the 1–2R weekly target.
+- **Check any time:** `python run_bot.py --forward-report`.
+
+## More history for more symbols
+```powershell
+python tools\download_dukascopy.py --years 3                  # XAUUSD, EURJPY, USDJPY, US30, GER40
+python lab.py --data data\history
+```
+Free Dukascopy data (close to, but not exactly, your broker's prices). With MT5 installed, `tools\export_mt5_history.py` gives your broker's exact prices. Add a symbol to `SCANNER_TRADE_SYMBOLS` only if it passes the lab.
 
 ## Before risking money
 1. Start with **gold only**: `.\start_scanner.ps1` with `SCANNER_SYMBOLS=XAUUSD`. Export **2–3 years** of your broker's data before adding other symbols.

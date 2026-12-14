@@ -76,6 +76,9 @@ class RiskConfig:
     max_signals_per_day: int = 15
     pause_drawdown_r: float = 25.0     # live circuit breaker: ~1.2x the worst backtest drawdown (tight A+B+T)
     max_trade_signals_per_day: int = 2 # A/B setups per day (watch-only alerts are not limited)
+    allow_high_risk: bool = False      # the scanner refuses risk_per_trade_pct above 1% unless this is true
+    weekly_target_low_r: float = 1.0   # realistic weekly target shown in Telegram (gold backtest: ~1.5R/week)
+    weekly_target_high_r: float = 2.0
 
 
 @dataclass(frozen=True)
@@ -140,3 +143,16 @@ class Settings:
 
     def with_strategy(self, **kw) -> "Settings":
         return replace(self, strategy=replace(self.strategy, **kw))
+
+
+def risk_check(risk: RiskConfig) -> tuple[bool, str]:
+    """(ok, message). Over 1% per trade is refused unless allow_high_risk; over 0.75% warns."""
+    pct = risk.risk_per_trade_pct
+    if pct > 1.0 and not risk.allow_high_risk:
+        return False, (f"Risk {pct}% per trade is above the 1% safety cap. At that size the worst gold backtest stretch "
+                       f"(-21R) would cost about {21 * pct:.0f}% of the account. Lower RISK_RISK_PER_TRADE_PCT, or set "
+                       f"RISK_ALLOW_HIGH_RISK=true if you really mean it.")
+    if pct > 0.75:
+        return True, (f"Warning: {pct}% risk per trade. The worst gold backtest stretch would be about "
+                      f"{21 * pct:.0f}% of the account – 0.5-0.75% is the recommended range.")
+    return True, ""

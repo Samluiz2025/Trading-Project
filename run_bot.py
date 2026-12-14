@@ -34,6 +34,7 @@ def main(argv=None) -> int:
     ap.add_argument("--once", action="store_true", help="run one cycle and exit")
     ap.add_argument("--models", nargs="*", default=None, help="sweep_bos sweep_bos_wide donchian ny_reversal london_judas sweep_bos_fvg sweep_bos_discount")
     ap.add_argument("--resume", action="store_true", help="clear the drawdown pause and exit")
+    ap.add_argument("--forward-report", action="store_true", help="print the forward-test status and exit")
     ap.add_argument("--poll-seconds", type=int, default=None, help=argparse.SUPPRESS)  # accepted for old scripts
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
@@ -59,10 +60,23 @@ def main(argv=None) -> int:
         rt = replace(rt, symbols=(a.symbol.upper(),))
     s = replace(s, runtime=rt)
 
+    from trading_bot.config import risk_check
     from trading_bot.core import alert_system
     from trading_bot.core.market_monitor import MarketMonitor
 
+    ok, msg = risk_check(s.risk)
+    if not ok:
+        log.error(msg)
+        return 2
+    if msg:
+        log.warning(msg)
+
     mon = MarketMonitor(s)
+    if a.forward_report:
+        from trading_bot.core import forward
+        st = forward.status(mon.store.trades(), mon.store.get("forward_start"))
+        print(json.dumps(st, indent=2))
+        return 0
     if a.resume:
         mon.resume()
         log.info("Pause cleared – drawdown is measured again from now.")

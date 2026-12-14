@@ -232,8 +232,10 @@ def get_chart_data(symbol: str = Query("EURUSD"), interval: str = Query("1h"),
 # ── panels of the old dashboard whose v2 back-ends were removed ─────────────
 @app.get("/forward-test")
 def get_forward_test(limit: int = Query(25), week_only: str = Query("false")):
-    return JSONResponse({"entries": [], "summary": {"count": 0, "closed": 0, "open": 0, "wins": 0, "losses": 0,
-                                                    "win_rate": 0, "total_r": 0, "average_r": 0}})
+    from trading_bot.core import forward
+    st = forward.status(store().trades(), store().get("forward_start"))
+    return JSONResponse({"status": st, "entries": [], "summary": {"count": st.get("trades", 0),
+                                                                    "total_r": st.get("total_r", 0)}})
 
 
 @app.get("/strategy-lab")
