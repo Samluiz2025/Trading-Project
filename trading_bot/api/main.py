@@ -187,7 +187,8 @@ def get_status():
                            "total_symbols": h.get("symbols", 0), "completed_symbols": h.get("evaluated", 0),
                            "last_progress_at": last or "-", "minutes_since_scan": round(age, 1) if age else None,
                            "stale_symbols": h.get("stale", []), "data_errors": h.get("data_errors", {}),
-                           "telegram": h.get("telegram"), "news": h.get("news")},
+                           "telegram": h.get("telegram"), "news": h.get("news"),
+                           "paused": h.get("paused"), "models": h.get("models")},
     })
 
 

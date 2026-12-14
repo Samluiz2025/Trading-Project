@@ -10,6 +10,8 @@ run_bot.py – start the live scanner.
 Telegram: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID (or the *_VALID_* variants).
 Risk: RISK_ACCOUNT_SIZE, RISK_RISK_PER_TRADE_PCT, RISK_MAX_OPEN_TRADES, RISK_MAX_DAILY_LOSS_R.
 Strategy: any StrategyConfig field as STRATEGY_<NAME>, e.g. STRATEGY_TARGET_RR=3.
+Models:   --models sweep_bos ny_reversal   (or SCANNER_MODELS=sweep_bos,ny_reversal)
+Pause:    new signals stop after RISK_PAUSE_DRAWDOWN_R of drawdown; `python run_bot.py --resume` clears it.
 """
 from __future__ import annotations
 
@@ -30,6 +32,8 @@ def main(argv=None) -> int:
     ap.add_argument("--universe", default=None, help="all | watchlist | forex | metals | indices | crypto")
     ap.add_argument("--source", default=None, help="auto | yfinance | binance | mt5 | csv | mock")
     ap.add_argument("--once", action="store_true", help="run one cycle and exit")
+    ap.add_argument("--models", nargs="*", default=None, help="sweep_bos london_judas ny_reversal sweep_bos_discount")
+    ap.add_argument("--resume", action="store_true", help="clear the drawdown pause and exit")
     ap.add_argument("--poll-seconds", type=int, default=None, help=argparse.SUPPRESS)  # accepted for old scripts
     ap.add_argument("-v", "--verbose", action="store_true")
     a = ap.parse_args(argv)
@@ -49,6 +53,8 @@ def main(argv=None) -> int:
         rt = replace(rt, universe=a.universe)
     if a.source:
         rt = replace(rt, source=a.source)
+    if a.models:
+        rt = replace(rt, models=tuple(m.lower() for m in a.models))
     if a.mode == "single":
         rt = replace(rt, symbols=(a.symbol.upper(),))
     s = replace(s, runtime=rt)
@@ -57,10 +63,15 @@ def main(argv=None) -> int:
     from trading_bot.core.market_monitor import MarketMonitor
 
     mon = MarketMonitor(s)
+    if a.resume:
+        mon.resume()
+        log.info("Pause cleared – drawdown is measured again from now.")
+        return 0
     log.info("Telegram alerts: %s", "ENABLED" if alert_system.telegram_enabled()
              else "DISABLED (set TELEGRAM_BOT_TOKEN + TELEGRAM_CHAT_ID)")
-    log.info("Source: %s | symbols: %d | risk %.2f%% of %.0f", rt.source, len(mon.symbols),
-             s.risk.risk_per_trade_pct, s.risk.account_size)
+    log.info("Source: %s | symbols: %d | models: %s | risk %.2f%% of %.0f | pause at -%.0fR", rt.source,
+             len(mon.symbols), ",".join(m.model for m in mon.models), s.risk.risk_per_trade_pct,
+             s.risk.account_size, s.risk.pause_drawdown_r)
 
     if a.mode == "single":
         from trading_bot.core import strategy

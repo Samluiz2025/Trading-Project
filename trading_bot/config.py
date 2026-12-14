@@ -35,6 +35,11 @@ class StrategyConfig:
     sweep_reclaim_bars: int = 3        # M15 bars price may stay beyond the level before closing back inside
     use_previous_day_levels: bool = True
     level_max_age_hours: int = 120     # ignore liquidity older than this
+    # Which liquidity pools count: h1_swing, prev_day, asian_range, london_range
+    liquidity: tuple = ("h1_swing", "prev_day")
+    session_level_ttl_hours: int = 6   # Asian/London range levels expire this long after they form
+    require_discount: bool = False     # BUY only below / SELL only above the middle of the dealing range
+    discount_lookback_days: int = 20   # dealing range = last N closed daily candles
 
     # Break of structure
     bos_window_bars: int = 24          # BOS must happen within N M15 bars after the sweep
@@ -55,6 +60,7 @@ class StrategyConfig:
 
     # Score (ranking / display only – gates above decide validity)
     min_score: int = 0
+    model: str = "sweep_bos"           # name used to tag signals and per-model stats
 
 
 @dataclass(frozen=True)
@@ -65,11 +71,13 @@ class RiskConfig:
     max_usd_majors_same_side: int = 2
     max_daily_loss_r: float = 3.0      # stop taking new signals for the day after -3R realised
     max_signals_per_day: int = 15
+    pause_drawdown_r: float = 12.0     # live circuit breaker: stop new signals after this drawdown (R)
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     source: str = "auto"               # auto | yfinance | binance | mt5 | csv | mock
+    models: tuple = ("SWEEP_BOS",)     # strategy models to run live (see core/models.py)
     symbols: tuple = ()                # empty = universe
     universe: str = "all"
     candle_close_delay_s: int = 20     # wait after the M15 close so the provider has the final bar
@@ -109,7 +117,7 @@ class Settings:
         def load(cls, prefix):
             kwargs = {}
             for f in fields(cls):
-                if f.name == "sessions":
+                if f.name in ("sessions", "liquidity"):
                     continue
                 cast = type(f.default) if f.default is not None else float
                 if cast is type(None):
