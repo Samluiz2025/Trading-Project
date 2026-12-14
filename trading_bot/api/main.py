@@ -137,7 +137,9 @@ def get_alerts(limit: int = Query(30)):
 
 @app.get("/performance")
 def get_performance(include_legacy: bool = Query(False)):
-    trades = [t for t in store().trades(include_legacy=include_legacy) if t.get("status") != "SKIPPED"]
+    everything = [t for t in store().trades(include_legacy=include_legacy) if t.get("status") != "SKIPPED"]
+    trades = [t for t in everything if t.get("tier", "A") != "WATCH"]          # A/B setups = real trades
+    watch = compute_performance([t for t in everything if t.get("tier") == "WATCH"])
     perf = compute_performance(trades)
     snap, health = _snapshot(), store().get("health") or {}
     valid = [s for s in snap["symbols"] if s.get("status") == "VALID_TRADE"]
@@ -147,7 +149,10 @@ def get_performance(include_legacy: bool = Query(False)):
         "profit_factor": perf["profit_factor"], "avg_rr_win": perf["avg_rr_win"],
         "expectancy_r": perf["expectancy_r"], "total_r": perf["total_r"], "max_drawdown_r": perf["max_drawdown_r"],
         "current_streak": perf["current_streak"], "per_pair": perf["per_pair"],
-        "per_strategy": perf["per_strategy"], "per_session": perf["per_session"],
+        "per_strategy": compute_performance(everything)["per_strategy"], "per_session": perf["per_session"],
+        "watch_only": {"closed_trades": watch["total_trades"], "win_rate": watch["win_rate_pct"],
+                       "expectancy_r": watch["expectancy_r"], "total_r": watch["total_r"],
+                       "per_pair": watch["per_pair"]},
         "recent_trades": perf["recent_trades"],
         "scan_diagnostics": {"evaluated_symbols": len(snap["symbols"]), "valid_candidates": len(valid),
                              "selected_candidates": valid},

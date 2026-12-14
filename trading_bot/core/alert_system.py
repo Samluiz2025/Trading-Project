@@ -106,9 +106,14 @@ def _fmt_time(iso: str) -> str:
         return iso
 
 
-def signal_text(sig: dict, sizing: dict | None, news: list[dict], news_status: str) -> str:
+_TIER_HEAD = {"A": "🅰 A-SETUP", "B": "🅱 B-SETUP", "WATCH": "👀 WATCH ONLY"}
+
+
+def signal_text(sig: dict, sizing: dict | None, news: list[dict], news_status: str,
+                tier: str = "A", evidence: str = "") -> str:
     icon = "🟢" if sig["bias"] == "BUY" else "🔴"
     lines = [
+        f"<b>{_TIER_HEAD.get(tier, tier)}</b>" + (f" – <i>{_e(evidence)}</i>" if evidence else ""),
         f"{icon} <b>{_e(sig['symbol'])} {_e(sig['bias'])} LIMIT</b> · score {sig['score']} ({_e(sig['confidence'])})",
         f"Entry <code>{sig['entry']}</code> | SL <code>{sig['sl']}</code> | TP <code>{sig['tp']}</code> (1:{sig['rr']})",
     ]

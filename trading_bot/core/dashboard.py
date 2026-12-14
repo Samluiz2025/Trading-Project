@@ -24,7 +24,10 @@ def row(state: EngineState, active: Optional[dict], source: str, stale: bool = F
     if active:
         status, stalk = "VALID_TRADE", "valid"
         score = int(active.get("score", 0))
-        msg = f"{active['status']} {active['bias']} – {active.get('entry')} / SL {active.get('sl')} / TP {active.get('tp')}"
+        tier = active.get("tier", "A")
+        label = {"A": "A-setup", "B": "B-setup", "WATCH": "WATCH ONLY (not validated – paper)"}.get(tier, tier)
+        msg = (f"{label}: {active['status']} {active['bias']} – {active.get('entry')} / SL {active.get('sl')}"
+               f" / TP {active.get('tp')}")
     else:
         status = "NO TRADE"
         score = (20 if state.direction else 0) + (10 if state.direction else 0) + (20 if ws else 0)
@@ -45,7 +48,7 @@ def row(state: EngineState, active: Optional[dict], source: str, stale: bool = F
         "daily_bias": state.daily_bias, "h4_bias": state.h4_bias, "h1_bias": state.h1_bias,
         "latest_price": state.latest_price, "session": state.session,
         "adx": round(state.adx, 1), "rsi": round(state.rsi, 1), "atr": state.atr_h1,
-        "timestamp": state.last_bar_close, "trade_status": a.get("status"),
+        "timestamp": state.last_bar_close, "trade_status": a.get("status"), "tier": a.get("tier"),
         "stalker": {"state": stalk, "score": score}, "tier": _tier(score), "rank": "-",
         "analysis_context": {"checklist": checklist, "session": {"session": state.session},
                              "regime": {"regime": "trending" if state.adx >= 20 else "ranging"},

@@ -51,6 +51,11 @@ class Bundle:
         return Bundle(symbol, m15, h1, resample(m15, "4h"), resample(m15, "1D"))
 
     @staticmethod
+    def from_base(symbol: str, base: pd.DataFrame, level_rule: str = "1h") -> "Bundle":
+        """Generic: `base` = entry candles (e.g. M5), levels on `level_rule` (e.g. "15min")."""
+        return Bundle(symbol, base, resample(base, level_rule), resample(base, "4h"), resample(base, "1D"))
+
+    @staticmethod
     def from_m15_h1(symbol: str, m15: pd.DataFrame, h1: pd.DataFrame, **flags) -> "Bundle":
         return Bundle(symbol, m15, h1, resample(h1, "4h"), resample(h1, "1D"), **flags)
 
@@ -257,7 +262,10 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
     h1_struct = ind.structure_from_swings(h1["high"].to_numpy(), h1["low"].to_numpy(), cfg.swing_strength)
     h1_hi_arr, h1_lo_arr = h1["high"].to_numpy(), h1["low"].to_numpy()
     m_atr = ind.atr(m15)
-    in_sess, sess_id = session_flags(m_open, cfg.sessions)
+    if cfg.sessions:
+        in_sess, sess_id = session_flags(m_open, cfg.sessions)
+    else:                                     # no session filter: every hour counts
+        in_sess, sess_id = np.ones(n_bars, dtype=bool), np.full(n_bars, -1, dtype=np.int8)
 
     low_events, high_events = liquidity_events(m15, h1, d, cfg)
     d_mid = _dealing_range_mid(d, cfg.discount_lookback_days)
@@ -308,17 +316,18 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
             want = "BUY"
         elif bias == -1 and (not cfg.require_h4_alignment or h4t != 1):
             want = "SELL"
+        allowed = {"BUY", "SELL"} if not cfg.require_bias else ({want} if want else set())
 
         # ── sweeps: update every level, both sides ─────────────────────────
         swept_lo = _update_levels(active_lo, k, l[k], c[k], "low", cfg.sweep_reclaim_bars, t_open)
         swept_hi = _update_levels(active_hi, k, h[k], c[k], "high", cfg.sweep_reclaim_bars, t_open)
 
-        if swept_lo and want == "BUY" and last_m_high is not None:
+        if swept_lo and "BUY" in allowed and last_m_high is not None:
             best = min(swept_lo, key=lambda s: s["ext"])
             setup["BUY"] = {"bar": k, "ext": best["ext"], "level": best["level"], "kind": best["kind"],
                             "bos": last_m_high, "deadline": k + cfg.bos_window_bars,
                             "start": max(best["breach"], 0) if best["breach"] >= 0 else k}
-        if swept_hi and want == "SELL" and last_m_low is not None:
+        if swept_hi and "SELL" in allowed and last_m_low is not None:
             best = max(swept_hi, key=lambda s: s["ext"])
             setup["SELL"] = {"bar": k, "ext": best["ext"], "level": best["level"], "kind": best["kind"],
                              "bos": last_m_low, "deadline": k + cfg.bos_window_bars,
@@ -328,7 +337,7 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
             s = setup[side]
             if s is None:
                 continue
-            if side != want:
+            if side not in allowed:
                 setup[side] = None
                 continue
             if k > s["bar"]:
@@ -494,11 +503,11 @@ def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h
             score += 5
             conf.append("Discount Entry" if buy else "Premium Entry")
     score += 5
-    session = cfg.sessions[sess_id[k]][3] if sess_id[k] >= 0 else "Off-session"
+    session = cfg.sessions[sess_id[k]][3] if sess_id[k] >= 0 else ("Any" if not cfg.sessions else "Off-session")
     conf += [f"Session: {session}", f"RR 1:{rr:.1f}"]
 
     t = int(m_close[k])
-    expires = t + cfg.order_expiry_bars * M15_NS
+    expires = t + cfg.order_expiry_bars * cfg.base_minutes * 60 * 10**9
     digits = 5 if abs(entry) < 50 else (3 if abs(entry) < 1000 else 2)
     return Signal(
         symbol=sym, bias=side, signal_time=_iso(t),

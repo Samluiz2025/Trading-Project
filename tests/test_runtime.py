@@ -164,7 +164,7 @@ class FakeData:
         return {}
 
 
-def _run_monitor(m15, store, start, end, mock=False):
+def _run_monitor(m15, store, start, end, mock=False, trade_symbols=("EURUSD",)):
     from trading_bot.core.market_monitor import MarketMonitor
 
     class NoNews:
@@ -173,7 +173,8 @@ def _run_monitor(m15, store, start, end, mock=False):
         def status(self, now=None): return "ok"
 
     s = Settings()
-    s = replace(s, runtime=replace(s.runtime, symbols=("EURUSD",), news_mode="off"))
+    s = replace(s, runtime=replace(s.runtime, symbols=("EURUSD",), news_mode="off", models=("sweep_bos",),
+                                   trade_symbols=trade_symbols))
     clock = {"now": start}
     mon = MarketMonitor(s, store=store, data=FakeData(m15, lambda: clock["now"], mock), news=NoNews(),
                         clock=lambda: clock["now"])
@@ -226,3 +227,21 @@ def test_api_endpoints(tmp_path, monkeypatch):
     for path in ("/alerts", "/strategy-lab", "/forward-test", "/digital-twin", "/broker-drafts",
                  "/execution-control", "/execution-scorecards", "/scan-report", "/backtest"):
         assert c.get(path).status_code == 200, path
+
+
+def test_unvalidated_symbol_is_watch_only(m15, tmp_store, window):
+    """Signals on symbols without a validated edge are labelled WATCH, paper-tracked, and never use risk slots."""
+    start, end, sig = window
+    _run_monitor(m15, tmp_store, start, end, trade_symbols=("XAUUSD",))
+    al = tmp_store.alerts(500)
+    assert [a["kind"] for a in al if a["kind"] in ("SIGNAL", "WATCH")] == ["WATCH"]
+    assert "WATCH ONLY" in [a for a in al if a["kind"] == "WATCH"][0]["text"]
+    t = tmp_store.trades()[0]
+    assert t["tier"] == "WATCH" and t["strategy"].startswith("WATCH")
+    assert not [a for a in al if a["kind"] in ("FILLED", "WIN", "LOSS", "R1", "EXPIRED", "MISSED")]
+
+
+def test_trade_signals_capped_per_day():
+    from trading_bot.core.risk import block_reason
+    cfg = RiskConfig(max_signals_per_day=2)
+    assert block_reason({"symbol": "XAUUSD", "bias": "BUY"}, [], 0.0, 2, cfg) == "daily signal cap"

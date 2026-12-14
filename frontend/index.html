@@ -755,7 +755,8 @@ function renderSetupCard(data) {
     return;
   }
   const scoreColor = score>=90 ? '#a67cff' : score>=80 ? '#00e5a0' : '#3d9fff';
-  const state = data.trade_status === 'FILLED' ? 'IN TRADE' : 'LIMIT PENDING';
+  const tierLabel = {A: 'A-SETUP', B: 'B-SETUP', WATCH: 'WATCH ONLY · paper'}[data.tier] || '';
+  const state = (tierLabel ? tierLabel + ' · ' : '') + (data.trade_status === 'FILLED' ? 'IN TRADE' : 'LIMIT PENDING');
   container.innerHTML = `
     <div class="setup-card ${isBuy?'':'sell'}">
       <div class="setup-header">
@@ -833,7 +834,8 @@ function renderAlerts(alerts) {
     const isBuy = (a.bias || '').toUpperCase() === 'BUY';
     const color = a.type === 'LOSS' ? 'var(--accent-red)' : a.type === 'WIN' ? 'var(--accent-green)'
                 : isBuy ? 'var(--accent-green)' : 'var(--accent-red)';
-    const what = a.type === 'SIGNAL' ? `${esc(a.bias)} @ ${a.entry}` : esc(a.type);
+    const what = a.type === 'SIGNAL' ? `${esc(a.tier || '')} ${esc(a.bias)} @ ${a.entry}`
+               : a.type === 'WATCH' ? `watch ${esc(a.bias)} @ ${a.entry}` : esc(a.type);
     return `<div class="alert-item">
       <div class="alert-dot" style="background:${color}"></div>
       <div class="alert-text"><strong style="color:${color}">${esc(a.pair)}</strong> ${what}${a.sent ? '' : ' <span style="color:var(--text-muted)">(not sent)</span>'}</div>
