@@ -85,6 +85,7 @@ class Signal:
     rsi: float
     bar_index: int = -1
     signal_id: str = ""
+    model: str = "sweep_bos"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -165,6 +166,63 @@ def _confirmed_swings(df: pd.DataFrame, n: int):
     return highs, lows
 
 
+def _session_range_events(m15: pd.DataFrame, tz: str, start_h: int, end_h: int, label: str, ttl_ns: int):
+    """High/low of a local-time window each day; usable from the window's end (local clock, DST-aware)."""
+    local = m15.index.tz_convert(ZoneInfo(tz))
+    mask = (local.hour >= start_h) & (local.hour < end_h)
+    if not mask.any():
+        return [], []
+    sub = m15[mask]
+    days = pd.Index(local[mask].date, name="day")
+    agg = sub.groupby(days).agg(high=("high", "max"), low=("low", "min"), n=("close", "size"))
+    lows, highs = [], []
+    for day, r in agg.iterrows():
+        if r["n"] < 4:                   # need at least an hour of candles to call it a range
+            continue
+        act = pd.Timestamp(day).tz_localize(ZoneInfo(tz)) + pd.Timedelta(hours=end_h)
+        act_ns = act.tz_convert("UTC").value
+        lows.append((act_ns, float(r["low"]), f"{label} low", act_ns + ttl_ns))
+        highs.append((act_ns, float(r["high"]), f"{label} high", act_ns + ttl_ns))
+    return lows, highs
+
+
+def liquidity_events(m15, h1, d, cfg: StrategyConfig):
+    """Liquidity pools as (activation_ns, level, kind, expiry_ns), sorted by activation."""
+    max_age = cfg.level_max_age_hours * 3600 * 10**9
+    ttl = cfg.session_level_ttl_hours * 3600 * 10**9
+    lows, highs = [], []
+    src = {x.lower() for x in cfg.liquidity}
+    if "h1_swing" in src:
+        h1_highs, h1_lows = _confirmed_swings(h1, cfg.swing_strength)
+        lows += [(t, lv, "H1 swing low", t + max_age) for t, lv, _ in h1_lows]
+        highs += [(t, lv, "H1 swing high", t + max_age) for t, lv, _ in h1_highs]
+    if "prev_day" in src and cfg.use_previous_day_levels and len(d):
+        d_close_ns = to_ns(d["close_time"])
+        for k in range(len(d)):
+            lows.append((d_close_ns[k], float(d["low"].iloc[k]), "Previous day low", d_close_ns[k] + max_age))
+            highs.append((d_close_ns[k], float(d["high"].iloc[k]), "Previous day high", d_close_ns[k] + max_age))
+    if "asian_range" in src:
+        lo, hi = _session_range_events(m15, "Europe/London", 0, 7, "Asian range", ttl)
+        lows += lo
+        highs += hi
+    if "london_range" in src:
+        lo, hi = _session_range_events(m15, "Europe/London", 7, 12, "London range", ttl)
+        lows += lo
+        highs += hi
+    lows.sort(key=lambda x: x[0])
+    highs.sort(key=lambda x: x[0])
+    return lows, highs
+
+
+def _dealing_range_mid(d: pd.DataFrame, n: int = 20) -> np.ndarray:
+    """Middle of the last n CLOSED daily candles' range (premium above, discount below)."""
+    if len(d) == 0:
+        return np.zeros(0)
+    hi = d["high"].rolling(n, min_periods=min(5, n)).max()
+    lo = d["low"].rolling(n, min_periods=min(5, n)).min()
+    return ((hi + lo) / 2).to_numpy()
+
+
 def _make_id(symbol: str, bias: str, ns: int) -> str:
     return hashlib.sha1(f"{symbol}|{bias}|{ns}".encode()).hexdigest()[:16]
 
@@ -201,21 +259,12 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
     m_atr = ind.atr(m15)
     in_sess, sess_id = session_flags(m_open, cfg.sessions)
 
-    # liquidity levels: (activation_ns, level, kind)
-    h1_highs, h1_lows = _confirmed_swings(h1, cfg.swing_strength)
-    low_events = [(t, lv, "H1 swing low") for t, lv, _ in h1_lows]
-    high_events = [(t, lv, "H1 swing high") for t, lv, _ in h1_highs]
-    if cfg.use_previous_day_levels and len(d):
-        d_close_ns = to_ns(d["close_time"])
-        for k in range(len(d)):
-            low_events.append((d_close_ns[k], float(d["low"].iloc[k]), "Previous day low"))
-            high_events.append((d_close_ns[k], float(d["high"].iloc[k]), "Previous day high"))
-    low_events.sort(key=lambda x: x[0])
-    high_events.sort(key=lambda x: x[0])
+    low_events, high_events = liquidity_events(m15, h1, d, cfg)
+    d_mid = _dealing_range_mid(d, cfg.discount_lookback_days)
 
+    h1_highs, h1_lows = _confirmed_swings(h1, cfg.swing_strength)
     m_highs, m_lows = _confirmed_swings(m15, cfg.swing_strength)
 
-    max_age = cfg.level_max_age_hours * 3600 * 10**9
     ptr = {"lo": 0, "hi": 0, "mh": 0, "ml": 0, "h1h": 0, "h1l": 0}
     active_lo: list[dict] = []
     active_hi: list[dict] = []
@@ -230,12 +279,12 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
 
         # activate liquidity confirmed before this bar opened
         while ptr["lo"] < len(low_events) and low_events[ptr["lo"]][0] <= t_open:
-            t, lv, kind = low_events[ptr["lo"]]
-            active_lo.append({"level": lv, "kind": kind, "t": t, "breach": -1, "ext": lv})
+            t, lv, kind, exp = low_events[ptr["lo"]]
+            active_lo.append({"level": lv, "kind": kind, "t": t, "exp": exp, "breach": -1, "ext": lv})
             ptr["lo"] += 1
         while ptr["hi"] < len(high_events) and high_events[ptr["hi"]][0] <= t_open:
-            t, lv, kind = high_events[ptr["hi"]]
-            active_hi.append({"level": lv, "kind": kind, "t": t, "breach": -1, "ext": lv})
+            t, lv, kind, exp = high_events[ptr["hi"]]
+            active_hi.append({"level": lv, "kind": kind, "t": t, "exp": exp, "breach": -1, "ext": lv})
             ptr["hi"] += 1
         # M15 swings confirmed up to and including this bar's close
         while ptr["mh"] < len(m_highs) and m_highs[ptr["mh"]][0] <= t_close:
@@ -261,8 +310,8 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
             want = "SELL"
 
         # ── sweeps: update every level, both sides ─────────────────────────
-        swept_lo = _update_levels(active_lo, k, l[k], c[k], "low", cfg.sweep_reclaim_bars, t_open, max_age)
-        swept_hi = _update_levels(active_hi, k, h[k], c[k], "high", cfg.sweep_reclaim_bars, t_open, max_age)
+        swept_lo = _update_levels(active_lo, k, l[k], c[k], "low", cfg.sweep_reclaim_bars, t_open)
+        swept_hi = _update_levels(active_hi, k, h[k], c[k], "high", cfg.sweep_reclaim_bars, t_open)
 
         if swept_lo and want == "BUY" and last_m_high is not None:
             best = min(swept_lo, key=lambda s: s["ext"])
@@ -293,9 +342,10 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
                     continue
                 if not in_sess[k]:
                     continue
+                mid = float(d_mid[di]) if di >= 0 and not np.isnan(d_mid[di]) else None
                 sig = _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h1_rsi,
                                     hi1, bias, h4t, sess_id, cfg, h1_high_levels, h1_low_levels,
-                                    h1_hi_arr, h1_lo_arr)
+                                    h1_hi_arr, h1_lo_arr, mid)
                 if sig is not None and sig.score >= cfg.min_score:
                     signals.append(sig)
             elif k >= s["deadline"]:
@@ -330,11 +380,11 @@ def run(bundle: Bundle, cfg: StrategyConfig, start_ns: Optional[int] = None) -> 
 
 
 def _update_levels(levels: list, k: int, extreme: float, close: float, side: str,
-                   reclaim_bars: int, t_open: int, max_age: int) -> list:
+                   reclaim_bars: int, t_open: int) -> list:
     """Advance sweep state of each level; return the levels swept (reclaimed) on this bar."""
     swept, keep = [], []
     for lv in levels:
-        if t_open - lv["t"] > max_age:
+        if t_open > lv["exp"]:
             continue
         beyond = extreme < lv["level"] if side == "low" else extreme > lv["level"]
         back_inside = close > lv["level"] if side == "low" else close < lv["level"]
@@ -360,7 +410,7 @@ def _update_levels(levels: list, k: int, extreme: float, close: float, side: str
 
 def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h1_rsi, hi1,
                   bias, h4t, sess_id, cfg: StrategyConfig, h1_high_levels, h1_low_levels,
-                  h1_hi_arr, h1_lo_arr) -> Optional[Signal]:
+                  h1_hi_arr, h1_lo_arr, d_mid: Optional[float] = None) -> Optional[Signal]:
     buy = side == "BUY"
     lo_j = max(s["start"] - 2, 0)
     ob = None
@@ -393,6 +443,9 @@ def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h
     cost = cost_for(sym, entry)
     if cost / risk > cfg.max_cost_fraction:
         return None
+    if cfg.require_discount:
+        if d_mid is None or (buy and entry > d_mid) or (not buy and entry < d_mid):
+            return None
 
     if cfg.tp_mode == "structure":
         recent = m_close[k] - 10 * 86400 * 10**9
@@ -455,7 +508,7 @@ def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h
         sweep_kind=s["kind"], sweep_level=s["level"], sweep_extreme=s["ext"], bos_level=s["bos"],
         ob_low=ob_low, ob_high=ob_high, daily_bias=_BIAS[bias], h4_bias=_BIAS[h4t],
         atr_m15=atr15, atr_h1=atr1, adx=adx, rsi=float(h1_rsi[hi1]) if hi1 >= 0 else 50.0,
-        bar_index=k, signal_id=_make_id(sym, side, t),
+        bar_index=k, signal_id=_make_id(sym, side, t), model=cfg.model,
     )
 
 

@@ -39,11 +39,16 @@ class _Series:
         return end
 
 
-def generate_signals(bundles: dict, settings: Settings, start_ns: Optional[int] = None) -> list[dict]:
-    out = []
-    for sym, b in bundles.items():
-        st = strategy.run(b, settings.strategy, start_ns=start_ns)
-        out.extend(s.to_dict() for s in st.signals)
+def generate_signals(bundles: dict, settings: Settings, start_ns: Optional[int] = None,
+                     configs: Optional[list] = None) -> list[dict]:
+    """Signals of one strategy config, or of several models merged (same signal id = one trade)."""
+    out, seen = [], set()
+    for cfg in configs or [settings.strategy]:
+        for sym, b in bundles.items():
+            for s in strategy.run(b, cfg, start_ns=start_ns).signals:
+                if s.signal_id not in seen:
+                    seen.add(s.signal_id)
+                    out.append(s.to_dict())
     out.sort(key=lambda s: (s["signal_time"], s["symbol"]))
     return out
 
@@ -98,7 +103,11 @@ def simulate(signals: list[dict], bundles: dict, settings: Settings, portfolio: 
 
 
 def run_backtest(bundles: dict, settings: Settings, portfolio: bool = True,
-                 start: Optional[str] = None) -> pd.DataFrame:
+                 start: Optional[str] = None, models: Optional[list[str]] = None) -> pd.DataFrame:
     start_ns = pd.Timestamp(start, tz="UTC").value if start else None
-    sigs = generate_signals(bundles, settings, start_ns)
+    configs = None
+    if models:
+        from ..core.models import model_config
+        configs = [model_config(m, settings.strategy) for m in models]
+    sigs = generate_signals(bundles, settings, start_ns, configs)
     return simulate(sigs, bundles, settings, portfolio=portfolio)

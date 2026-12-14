@@ -2,7 +2,12 @@
 
 An automated Smart Money Concepts scanner for forex, gold, indices and crypto. It sends Telegram alerts with entry, stop, target and position size, tracks every alert until it is filled, cancelled, won or lost, and includes a backtester that runs **exactly the same code** on historical data.
 
-> **Status (Dec 2026):** in six months of real data the v3 model breaks even after costs (53 trades, −0.00R per trade). The old v2 engine lost 0.14R per trade on the same data. v3 is a sound base, **not yet a proven edge**. See [docs/backtest-report-2026-12.md](docs/backtest-report-2026-12.md) and the "Before risking money" section.
+> **Status (Dec 2026):**
+> - **Gold:** on almost four years of spot gold (2023–2026), the `sweep_bos` model made **+0.61R per trade after costs** (63 trades, profit factor 1.99, worst drawdown −8.3R). It held up when settings changed, and it held up in a walk-forward test on unseen data.
+> - **Everything else:** across 15 instruments in a 6-month sample it broke even. The old v2 engine lost 0.14R per trade on the same data.
+> - **Recommendation:** trade gold, and watch the other symbols until longer data confirms them.
+>
+> See [docs/research-report-2026-12-gold-walkforward.md](docs/research-report-2026-12-gold-walkforward.md) and [docs/backtest-report-2026-12.md](docs/backtest-report-2026-12.md).
 
 ## The model
 Every step is a hard rule. A setup is valid only when **all** of them pass:
@@ -24,6 +29,18 @@ Every step is a hard rule. A setup is valid only when **all** of them pass:
    - one trade per symbol
 
 The score (0–100) is only for ranking and display; it never turns a failed rule into a trade.
+
+### Models (`trading_bot/core/models.py`)
+Every model is a preset of the same engine, so they all share the same candle handling, costs and risk rules.
+
+| Model | Liquidity swept | When | Gold 2023–26 |
+|---|---|---|---|
+| `sweep_bos` (default) | H1 swing / previous day high or low | London 07–12, New York 08–13 | **+0.61R/trade** |
+| `ny_reversal` | London-session high/low | New York 08–11 | +0.44R |
+| `sweep_bos_discount` | as sweep_bos, buys only in the discount of the 5-day range (sells only in premium) | as sweep_bos | +0.42R |
+| `london_judas` | Asian-range high/low | London 07–10 | +0.10R |
+
+Running several models together made *less* money than `sweep_bos` alone, so the default is one model. To choose models: `--models sweep_bos ny_reversal` or `SCANNER_MODELS=...`.
 
 Every number is in `trading_bot/config.py` and can be overridden with environment variables (`STRATEGY_TARGET_RR=2.5`, `RISK_MAX_OPEN_TRADES=2`, ...).
 
@@ -79,8 +96,24 @@ python backtest.py --data data\history --compare-legacy      # old v2 engine on 
 - **Input:** one CSV per symbol (`EURUSD_15m.csv`, columns `datetime,open,high,low,close,volume`, UTC). `tools/export_mt5_history.py` writes years of your broker's history in this format.
 - **Output:** expectancy in R after costs, win rate, profit factor, max drawdown, worst day, a bootstrap estimate of how likely the edge is real, and breakdowns by symbol, session, direction and month. Trades are saved to `backtest_results/`.
 
+### Walk-forward test (does adapting to recent markets help?)
+```powershell
+python walkforward.py --data data\gold --train-months 12 --test-months 3
+```
+Every 3 months it picks the best model and settings on the previous 12 months, trades them on the next 3 unseen months, and reports only those unseen months. On gold, re-picking every 3 months made **+8R**, while keeping the fixed v3 rules made **+21.5R**. Chasing what worked recently cost money.
+
+### Data tools
+| Tool | What you get |
+|---|---|
+| `tools/build_gold_history.py` | XAUUSD 2023–2026 M15 candles from free Dukascopy ticks (~2 GB download, keeps ~6 MB) |
+| `tools/export_mt5_history.py` | Years of M15 history for every symbol from your broker's MT5 (best) |
+| `tools/download_sample_data.py` | 6-month sample, 15 instruments |
+
+### Circuit breaker
+New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 12R, about 1.5× the worst gold backtest drawdown). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
+
 ## Before risking money
-1. Export **2–3 years** of your broker's data and backtest it.
+1. Start with **gold only**: `.\start_scanner.ps1` with `SCANNER_SYMBOLS=XAUUSD`. Export **2–3 years** of your broker's data before adding other symbols.
 2. **Walk-forward:** choose settings on the older data, then test once on the most recent 6–12 months without changing anything.
 3. **Forward-test** with alerts only (or demo) for 4–8 weeks. Compare `/performance` with the backtest.
 4. Go live only if the expectancy that held up on unseen data is clearly positive after costs, and the worst drawdown at your risk size fits your prop firm's daily and total limits.
@@ -88,10 +121,12 @@ python backtest.py --data data\history --compare-legacy      # old v2 engine on 
 ## Project layout
 ```
 run_bot.py                    live scanner
-backtest.py                   backtester CLI
+backtest.py                   backtester CLI (--models to combine models)
+walkforward.py                walk-forward test CLI
 tools/                        MT5 history export, sample data download
 trading_bot/config.py         every setting, trading costs
-trading_bot/core/strategy.py  the model (used live AND in backtests)
+trading_bot/core/strategy.py  the engine (used live AND in backtests)
+trading_bot/core/models.py    named SMC models (presets of the engine)
 trading_bot/core/lifecycle.py order -> fill -> win/loss (used live AND in backtests)
 trading_bot/core/risk.py      portfolio rules + position size (live AND backtests)
 trading_bot/core/timeframes.py closed-candle handling, broker server-time H4/D1

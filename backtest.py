@@ -53,6 +53,8 @@ def main(argv=None) -> int:
     ap.add_argument("--start", default=None, help="only count signals after this date (YYYY-MM-DD)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a strategy setting")
     ap.add_argument("--no-portfolio", action="store_true", help="ignore portfolio risk caps")
+    ap.add_argument("--models", nargs="*", default=None,
+                    help="run these models together (sweep_bos london_judas ny_reversal sweep_bos_discount)")
     ap.add_argument("--compare-legacy", action="store_true", help="also replay the old v2 engine")
     ap.add_argument("--out", default="backtest_results", help="output folder")
     a = ap.parse_args(argv)
@@ -63,7 +65,7 @@ def main(argv=None) -> int:
         sys.exit(f"No CSV files found in {a.data}")
     print(f"Loaded {len(bundles)} symbols: {', '.join(bundles)}")
 
-    trades = run_backtest(bundles, settings, portfolio=not a.no_portfolio, start=a.start)
+    trades = run_backtest(bundles, settings, portfolio=not a.no_portfolio, start=a.start, models=a.models)
     summary = report.summarize(trades, settings.risk.risk_per_trade_pct)
     boot = report.bootstrap_expectancy(trades) if not trades.empty else {}
     print(report.format_text("NEW ENGINE", summary, boot))
