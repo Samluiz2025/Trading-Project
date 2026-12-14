@@ -7,6 +7,7 @@ risk rules, and can be backtested and walk-forward tested the same way.
   london_judas       Asian-range high/low swept in the London open (07-10 London) -> M15 BOS
   ny_reversal        London-session high/low swept in the New York open (08-11 NY) -> M15 BOS
   sweep_bos_discount sweep_bos, but BUY only in discount / SELL only in premium of the 5-day range
+  sweep_bos_fvg      sweep_bos, entry in the middle of the displacement's fair-value gap
   sweep_bos_wide     sweep_bos without the H4 filter and with Asian/London ranges as extra liquidity
                      (about 2x the signals; the extra ones earned less – used for B-setups)
 
@@ -31,17 +32,47 @@ MODELS: dict[str, dict] = {
         "bos_window_bars": 12,
     },
     "sweep_bos_discount": {"require_discount": True, "discount_lookback_days": 5},
+    "sweep_bos_fvg": {"entry_mode": "fvg"},
     "sweep_bos_wide": {
         "require_h4_alignment": False,
         "liquidity": ("h1_swing", "prev_day", "asian_range", "london_range"),
     },
 }
 
+# Strategy-lab models (different families, see trading_bot/lab/strategies.py) that passed
+# the lab's fixed rules on gold 2023-26. Name -> default parameters.
+LAB_MODELS: dict[str, dict] = {
+    "donchian": {"n": 48, "rr": 2.0, "atr_mult": 2.0, "trend": True},
+}
+
+# Trades in the same slot exclude each other on a symbol; different slots may run side by side.
+SLOTS = {"sweep_bos": "smc", "sweep_bos_wide": "smc", "sweep_bos_fvg": "smc", "sweep_bos_discount": "smc",
+         "ny_reversal": "smc", "london_judas": "smc", "donchian": "trend"}
+
+# Which alert tier each model feeds on a validated symbol (anything else: first model A, others B).
+MODEL_TIER = {"sweep_bos": "A", "sweep_bos_wide": "B", "donchian": "T"}
+
+
+def slot_of(model: str | None) -> str:
+    return SLOTS.get((model or "sweep_bos").lower(), (model or "sweep_bos").lower())
+
+
+def is_lab_model(name: str) -> bool:
+    return name.strip().lower() in LAB_MODELS
+
+
+def lab_signals(name: str, bundle) -> list[dict]:
+    from ..lab import strategies   # lazy: lab imports this module
+    key = name.strip().lower()
+    return getattr(strategies, key)(bundle, **LAB_MODELS[key])
+
+
 # What each alert tier has shown in testing (docs/research-report-2026-12-gold-walkforward.md,
 # docs/frequency-report-2026-12.md). Shown in every alert so you know what you are looking at.
 TIER_EVIDENCE = {
     "A": "gold 2023-26 backtest: +0.61R/trade over 63 trades",
     "B": "gold 2023-26 backtest: +0.24R/trade over 65 trades",
+    "T": "gold 2023-26 backtest: +0.24R/trade over 286 trades (stronger on buys)",
     "WATCH": "not validated for this symbol – paper-tracked only, do not trade yet",
 }
 

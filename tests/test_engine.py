@@ -130,3 +130,19 @@ def test_sell_side_mirror():
     t = _trade("SELL", entry=1.1000, sl=1.1050, tp=1.0850)
     advance(t, _bars([(1.0990, 1.1001, 1.0985, 1.0990), (1.0990, 1.0995, 1.0840, 1.0850)]))
     assert t["status"] == "WIN"
+
+
+def test_market_order_fills_at_next_open():
+    t = _trade()
+    t["order"] = "market"
+    advance(t, _bars([(1.1020, 1.1030, 1.1015, 1.1025)]))
+    assert t["status"] == "FILLED" and t["fill_price"] == 1.1020
+
+
+def test_time_exit_closes_at_candle_close():
+    t = _trade()
+    t["order"] = "market"
+    t["exit_by"] = "2026-03-02T08:30:00+00:00"
+    advance(t, _bars([(1.1000, 1.1010, 1.0990, 1.1005), (1.1005, 1.1030, 1.1000, 1.1025)]))
+    assert t["status"] == "WIN" and t["exit_reason"] == "time"
+    assert t["r_gross"] == pytest.approx((1.1025 - 1.1000) / 0.005)

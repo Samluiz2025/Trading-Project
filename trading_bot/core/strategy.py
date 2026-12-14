@@ -431,7 +431,20 @@ def _build_signal(sym, side, k, s, o, h, l, c, m_close, m_atr, h1_atr, h1_adx, h
     if ob is None:
         ob = s["bar"]
     ob_low, ob_high = float(l[ob]), float(h[ob])
-    if cfg.entry_mode == "ob_mid":
+    if cfg.entry_mode == "fvg":
+        # middle of the most recent fair-value gap left by the displacement
+        gap = None
+        for j in range(k - 1, max(s["bar"], 1) - 1, -1):
+            if buy and l[j + 1] > h[j - 1]:
+                gap = (h[j - 1], l[j + 1])
+                break
+            if not buy and h[j + 1] < l[j - 1]:
+                gap = (h[j + 1], l[j - 1])
+                break
+        if gap is None:
+            return None
+        entry = (gap[0] + gap[1]) / 2
+    elif cfg.entry_mode == "ob_mid":
         entry = (ob_low + ob_high) / 2
     else:
         entry = ob_high if buy else ob_low

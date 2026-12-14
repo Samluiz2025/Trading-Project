@@ -5,9 +5,10 @@ An automated Smart Money Concepts scanner for forex, gold, indices and crypto. I
 > **Status (Dec 2026):**
 > - **Gold:** on almost four years of spot gold (2023–2026), the `sweep_bos` model made **+0.61R per trade after costs** (63 trades, profit factor 1.99, worst drawdown −8.3R). It held up when settings changed, and it held up in a walk-forward test on unseen data.
 > - **Everything else:** across 15 instruments in a 6-month sample it broke even. The old v2 engine lost 0.14R per trade on the same data.
-> - **Recommendation:** trade gold, and watch the other symbols until longer data confirms them.
+> - **Strategy lab:** of 11 strategy families tested on gold, 4 passed every rule. Running `sweep_bos` + `sweep_bos_wide` + the Donchian trend breakout together made about **+0.6R a week** (≈2 trades a week, worst drawdown −17R).
+> - **Recommendation:** trade gold with those three at 0.5% risk, and watch the other symbols until longer data confirms them.
 >
-> See [docs/research-report-2026-12-gold-walkforward.md](docs/research-report-2026-12-gold-walkforward.md) and [docs/backtest-report-2026-12.md](docs/backtest-report-2026-12.md).
+> See [docs/strategy-lab-2026-12.md](docs/strategy-lab-2026-12.md), [docs/research-report-2026-12-gold-walkforward.md](docs/research-report-2026-12-gold-walkforward.md) and [docs/backtest-report-2026-12.md](docs/backtest-report-2026-12.md).
 
 ## The model
 Every step is a hard rule. A setup is valid only when **all** of them pass:
@@ -43,14 +44,28 @@ Every model is a preset of the same engine, so they all share the same candle ha
 
 Running `ny_reversal` or `london_judas` together with `sweep_bos` made *less* money. The live default is `sweep_bos` + `sweep_bos_wide`, which feed the A and B tiers below. To choose models: `--models ...` or `SCANNER_MODELS=...`.
 
+### Strategy lab
+```powershell
+python lab.py --data data\gold
+```
+Runs 11 strategy families through the same honest backtest:
+- SMC variants
+- Donchian breakout and EMA pullback (trend)
+- London breakout and NY opening range (session breakouts)
+- RSI(2) and Bollinger fade (mean reversion)
+
+Each is judged with six pass/fail rules fixed in advance (`trading_bot/lab/run.py`). To test your own idea, add a function to `trading_bot/lab/strategies.py` and a line to `FAMILIES`.
+
 ### Alert tiers
 | Tier | When | What it means |
 |---|---|---|
 | 🅰 A-setup | `sweep_bos` on a validated symbol (`SCANNER_TRADE_SYMBOLS`, default `XAUUSD`) | gold 2023–26: +0.61R/trade |
 | 🅱 B-setup | extra `sweep_bos_wide` signals on a validated symbol | gold 2023–26: +0.24R/trade |
+| 📈 Trend-setup | Donchian 48h breakout with the daily trend (market order) on a validated symbol | gold 2023–26: +0.24R/trade over 286 trades, mostly on buys |
 | 👀 Watch only | any setup on any other symbol | not validated: tracked as a paper trade, not counted in risk or performance |
 
-- At most 2 A/B setups a day (`RISK_MAX_TRADE_SIGNALS_PER_DAY`). Across 35 symbols, watch alerts come to about 5–10 a day; set `SCANNER_WATCH_ALERTS=false` to stop them.
+- SMC trades and trend trades use separate slots, so one of each may be open on a symbol at the same time.
+- At most 2 A/B/T setups a day (`RISK_MAX_TRADE_SIGNALS_PER_DAY`). Across 35 symbols, watch alerts come to about 5–10 a day; set `SCANNER_WATCH_ALERTS=false` to stop them.
 - **Why not 5 tradeable signals a day?** On every dataset tested, more signals meant losing signals. See [docs/frequency-report-2026-12.md](docs/frequency-report-2026-12.md).
 
 Every number is in `trading_bot/config.py` and can be overridden with environment variables (`STRATEGY_TARGET_RR=2.5`, `RISK_MAX_OPEN_TRADES=2`, ...).
@@ -68,6 +83,7 @@ python -m venv .venv
 $env:TELEGRAM_BOT_TOKEN = "123:ABC"
 $env:TELEGRAM_CHAT_ID   = "123456"
 $env:RISK_ACCOUNT_SIZE  = "10000"
+$env:RISK_RISK_PER_TRADE_PCT = "0.5"   # default; worst gold backtest stretch ≈ 8.6% at this size
 .\start_scanner.ps1
 
 # 3. Dashboard (second window) -> http://127.0.0.1:8000
@@ -121,7 +137,7 @@ Every 3 months it picks the best model and settings on the previous 12 months, t
 | `tools/download_sample_data.py` | 6-month sample, 15 instruments |
 
 ### Circuit breaker
-New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 12R, about 1.5× the worst gold backtest drawdown). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
+New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 20R, about 1.2× the worst drawdown of the live default A+B+T combination in the gold backtest; ≈10% of the account at 0.5% risk). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
 
 ## Before risking money
 1. Start with **gold only**: `.\start_scanner.ps1` with `SCANNER_SYMBOLS=XAUUSD`. Export **2–3 years** of your broker's data before adding other symbols.
@@ -147,7 +163,8 @@ trading_bot/core/store.py     SQLite store
 trading_bot/core/alert_system.py  Telegram outbox
 trading_bot/core/news.py      economic calendar
 trading_bot/api/main.py       read-only dashboard API
-trading_bot/backtest/         backtest engine, report, frozen v2 strategy for comparison
+trading_bot/backtest/         backtest engine, report, walk-forward, frozen v2 strategy for comparison
+trading_bot/lab/              strategy lab: strategy families + pass/fail runner (lab.py)
 tests/                        pytest suite (runs on every push via GitHub Actions)
 ```
 

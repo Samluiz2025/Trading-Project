@@ -755,7 +755,7 @@ function renderSetupCard(data) {
     return;
   }
   const scoreColor = score>=90 ? '#a67cff' : score>=80 ? '#00e5a0' : '#3d9fff';
-  const tierLabel = {A: 'A-SETUP', B: 'B-SETUP', WATCH: 'WATCH ONLY · paper'}[data.tier] || '';
+  const tierLabel = {A: 'A-SETUP', B: 'B-SETUP', T: 'TREND-SETUP', WATCH: 'WATCH ONLY · paper'}[data.tier] || '';
   const state = (tierLabel ? tierLabel + ' · ' : '') + (data.trade_status === 'FILLED' ? 'IN TRADE' : 'LIMIT PENDING');
   container.innerHTML = `
     <div class="setup-card ${isBuy?'':'sell'}">
