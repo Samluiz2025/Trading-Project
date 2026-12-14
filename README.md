@@ -6,7 +6,8 @@ An automated Smart Money Concepts scanner for forex, gold, indices and crypto. I
 > - **Gold:** on almost four years of spot gold (2023–2026), the `sweep_bos` model made **+0.61R per trade after costs** (63 trades, profit factor 1.99, worst drawdown −8.3R). It held up when settings changed, and it held up in a walk-forward test on unseen data.
 > - **Everything else:** across 15 instruments in a 6-month sample it broke even. The old v2 engine lost 0.14R per trade on the same data.
 > - **Strategy lab:** of 11 strategy families tested on gold, 4 passed every rule. Running `sweep_bos` + `sweep_bos_wide` + the Donchian trend breakout together made about **+0.6R a week** (≈2 trades a week, worst drawdown −17R).
-> - **Recommendation:** trade gold with those three at 0.5% risk, and watch the other symbols until longer data confirms them.
+> - **Tighter stops, same targets:** keeping the higher-timeframe target but using a smaller stop (SMC 50%, trend 25%) raised that to about **+1.5R a week**. The win rate drops to about 21% and losing streaks of up to 18 trades are normal. See [docs/tight-stops-2026-12.md](docs/tight-stops-2026-12.md).
+> - **Recommendation:** trade gold with the tight A/B/T setups at 0.5% risk, check your real gold costs, and watch the other symbols until longer data confirms them.
 >
 > See [docs/strategy-lab-2026-12.md](docs/strategy-lab-2026-12.md), [docs/research-report-2026-12-gold-walkforward.md](docs/research-report-2026-12-gold-walkforward.md) and [docs/backtest-report-2026-12.md](docs/backtest-report-2026-12.md).
 
@@ -41,6 +42,8 @@ Every model is a preset of the same engine, so they all share the same candle ha
 | `sweep_bos_discount` | as sweep_bos, buys only in the discount of the 5-day range (sells only in premium) | as sweep_bos | +0.42R |
 | `london_judas` | Asian-range high/low | London 07–10 | +0.10R |
 | `sweep_bos_wide` | as sweep_bos plus Asian/London ranges, no H4 filter | as sweep_bos | +0.43R (its extra trades alone: +0.24R) |
+| `sweep_bos_tight` / `sweep_bos_wide_tight` | as above with half the stop, same target (3R → 6R) | as above | +0.99R / +0.98R |
+| `donchian` / `donchian_tight` (lab models) | H1 48h breakout with the daily trend; tight = a quarter of the stop, same target (2R → 8R) | any hour | +0.24R / +0.56R |
 
 Running `ny_reversal` or `london_judas` together with `sweep_bos` made *less* money. The live default is `sweep_bos` + `sweep_bos_wide`, which feed the A and B tiers below. To choose models: `--models ...` or `SCANNER_MODELS=...`.
 
@@ -59,9 +62,11 @@ Each is judged with six pass/fail rules fixed in advance (`trading_bot/lab/run.p
 ### Alert tiers
 | Tier | When | What it means |
 |---|---|---|
-| 🅰 A-setup | `sweep_bos` on a validated symbol (`SCANNER_TRADE_SYMBOLS`, default `XAUUSD`) | gold 2023–26: +0.61R/trade |
-| 🅱 B-setup | extra `sweep_bos_wide` signals on a validated symbol | gold 2023–26: +0.24R/trade |
-| 📈 Trend-setup | Donchian 48h breakout with the daily trend (market order) on a validated symbol | gold 2023–26: +0.24R/trade over 286 trades, mostly on buys |
+| 🅰 A-setup | `sweep_bos_tight` on a validated symbol (`SCANNER_TRADE_SYMBOLS`, default `XAUUSD`) | gold 2023–26: +0.99R/trade, ~29% win rate |
+| 🅱 B-setup | extra `sweep_bos_wide_tight` signals on a validated symbol | part of the +1.5R/week portfolio |
+| 📈 Trend-setup | `donchian_tight`: H1 48h breakout with the daily trend, market order, 8R target | gold 2023–26: +0.56R/trade over 354 trades, ~18% win rate |
+
+Want the calmer normal-stop versions (40% win rate, +0.6R a week)? Set `SCANNER_MODELS=sweep_bos,sweep_bos_wide,donchian`.
 | 👀 Watch only | any setup on any other symbol | not validated: tracked as a paper trade, not counted in risk or performance |
 
 - SMC trades and trend trades use separate slots, so one of each may be open on a symbol at the same time.
@@ -137,7 +142,7 @@ Every 3 months it picks the best model and settings on the previous 12 months, t
 | `tools/download_sample_data.py` | 6-month sample, 15 instruments |
 
 ### Circuit breaker
-New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 20R, about 1.2× the worst drawdown of the live default A+B+T combination in the gold backtest; ≈10% of the account at 0.5% risk). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
+New signals stop automatically once the drawdown reaches `RISK_PAUSE_DRAWDOWN_R` (default 25R, about 1.2× the worst drawdown of the live default tight A+B+T combination in the gold backtest; ≈12.5% of the account at 0.5% risk). You get a Telegram message, and open trades are still tracked. Review what went wrong, then run `python run_bot.py --resume`.
 
 ## Before risking money
 1. Start with **gold only**: `.\start_scanner.ps1` with `SCANNER_SYMBOLS=XAUUSD`. Export **2–3 years** of your broker's data before adding other symbols.

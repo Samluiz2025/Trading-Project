@@ -55,6 +55,7 @@ class StrategyConfig:
     max_cost_fraction: float = 0.15    # reject if spread+slippage > 15% of the risk
     order_expiry_bars: int = 16        # pending limit order lives 4h (16 x M15)
     breakeven_at_r: Optional[float] = None  # move SL to entry at +N R (None = off)
+    stop_fraction: float = 1.0         # <1 = tighter stop on the SAME target price (e.g. 0.5 -> 3R becomes 6R)
 
     # Sessions (local clock times, DST-aware)
     sessions: tuple = (("Europe/London", 7, 12, "London"), ("America/New_York", 8, 13, "New York"))
@@ -73,14 +74,14 @@ class RiskConfig:
     max_usd_majors_same_side: int = 2
     max_daily_loss_r: float = 3.0      # stop taking new signals for the day after -3R realised
     max_signals_per_day: int = 15
-    pause_drawdown_r: float = 20.0     # live circuit breaker: ~1.3x the worst backtest drawdown (A+T)
+    pause_drawdown_r: float = 25.0     # live circuit breaker: ~1.2x the worst backtest drawdown (tight A+B+T)
     max_trade_signals_per_day: int = 2 # A/B setups per day (watch-only alerts are not limited)
 
 
 @dataclass(frozen=True)
 class RuntimeConfig:
     source: str = "auto"               # auto | yfinance | binance | mt5 | csv | mock
-    models: tuple = ("SWEEP_BOS", "SWEEP_BOS_WIDE", "DONCHIAN")  # tiers A, B, T (core/models.py)
+    models: tuple = ("SWEEP_BOS_TIGHT", "SWEEP_BOS_WIDE_TIGHT", "DONCHIAN_TIGHT")  # tiers A, B, T
     trade_symbols: tuple = ("XAUUSD",) # symbols with a validated edge; everything else is watch-only
     watch_alerts: bool = True          # send Telegram alerts for watch-only setups too
     symbols: tuple = ()                # empty = universe

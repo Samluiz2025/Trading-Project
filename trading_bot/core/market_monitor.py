@@ -26,7 +26,7 @@ from . import dashboard, strategy
 from .data_fetcher import MarketData
 from .instrument_universe import get_instrument_universe, normalize_instrument_symbol
 from .lifecycle import OPEN_STATES, advance, bars_from_frame, new_trade
-from .models import MODEL_TIER, TIER_EVIDENCE, is_lab_model, lab_signals, model_config
+from .models import MODEL_EVIDENCE, MODEL_TIER, TIER_EVIDENCE, is_lab_model, lab_signals, model_config
 from .news import NewsCalendar
 from .performance_tracker import compute_performance
 from .risk import block_reason, position_size
@@ -144,7 +144,9 @@ class MarketMonitor:
             sizing = position_size(sig["symbol"], sig["entry"], sig["sl"], self.s.risk.account_size,
                                    self.s.risk.risk_per_trade_pct, prices) if tradeable else None
             text = alerts.signal_text(sig, sizing, near, self.news.status(now.to_pydatetime()),
-                                      tier=sig["tier"], evidence=TIER_EVIDENCE.get(sig["tier"], ""))
+                                      tier=sig["tier"],
+                                      evidence=(TIER_EVIDENCE["WATCH"] if sig["tier"] == "WATCH"
+                                                else MODEL_EVIDENCE.get(sig.get("model"), TIER_EVIDENCE.get(sig["tier"], ""))))
             if tradeable or self.s.runtime.watch_alerts:
                 alerts.queue(self.store, "SIGNAL" if tradeable else "WATCH", text, {**sig, "sizing": sizing},
                              sig["symbol"], dedup_key=f"SIGNAL:{sig['signal_id']}")
