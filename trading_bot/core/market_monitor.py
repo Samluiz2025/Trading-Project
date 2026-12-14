@@ -30,7 +30,12 @@ from .models import MODEL_EVIDENCE, MODEL_TIER, TIER_EVIDENCE, is_lab_model, lab
 from .news import NewsCalendar
 from .performance_tracker import compute_performance
 from .risk import block_reason, position_size
+from . import forward
 from .store import Store
+
+
+def usd(x: float) -> str:
+    return f"{'+' if x > 0 else '-' if x < 0 else ''}${abs(x):,.0f}"
 
 
 def is_trade_tier(t: dict) -> bool:
@@ -64,6 +69,8 @@ class MarketMonitor:
     def cycle(self) -> dict:
         t0 = time.time()
         now = self.clock()
+        if not self.store.get("forward_start"):
+            self.store.set("forward_start", now.isoformat())       # first live scan = forward test day 1
         self.data.refresh()
         if self.s.runtime.news_mode != "off":
             self.news.refresh(now.to_pydatetime())
@@ -236,13 +243,22 @@ class MarketMonitor:
         r_today = sum(float(t["r_net"]) for t in today)
         r_week = sum(float(t["r_net"]) for t in week)
         w_week = closed_since(watch, week_start)
+        per_r = self.s.risk.account_size * self.s.risk.risk_per_trade_pct / 100
+        lo_t, hi_t = self.s.risk.weekly_target_low_r, self.s.risk.weekly_target_high_r
         text = (f"📊 <b>Daily summary {day}</b>\n"
-                f"A/B trades closed today: {len(today)} ({r_today:+.2f}R) · this week {r_week:+.2f}R\n"
+                f"A/B/T closed today: {len(today)} ({r_today:+.2f}R = {usd(r_today * per_r)})\n"
+                f"This week: {r_week:+.2f}R = {usd(r_week * per_r)} · target {lo_t:g}-{hi_t:g}R\n"
                 f"Open/pending: {perf['open']}\n"
-                f"All time A/B: {perf['total_trades']} trades, win rate {perf['win_rate_pct']}%, "
-                f"{perf['expectancy_r']:+.2f}R/trade, total {perf['total_r']:+.2f}R\n"
+                f"All time A/B/T: {perf['total_trades']} trades, win rate {perf['win_rate_pct']}%, "
+                f"{perf['expectancy_r']:+.2f}R/trade, total {perf['total_r']:+.2f}R = {usd(perf['total_r'] * per_r)}\n"
                 f"👀 Watch (paper): this week {sum(float(t['r_net']) for t in w_week):+.2f}R; "
                 f"all time {wperf['total_trades']} trades, {wperf['expectancy_r']:+.2f}R/trade")
+        if now.weekday() == 4:   # Friday: forward-test check against the backtest
+            fw = forward.status(trades, self.store.get("forward_start"), now.to_pydatetime())
+            if fw.get("weeks", 0) >= 1:
+                text += (f"\n\n🧪 <b>Forward test, week {fw['weeks']:.0f}</b>: {fw['total_r']:+.1f}R "
+                         f"({usd(fw['total_r'] * per_r)}) · normal range {fw['band_low']:+.0f} to {fw['band_high']:+.0f}R, "
+                         f"typical {fw['band_typical']:+.0f}R\n{fw['verdict']}")
         alerts.queue(self.store, "SUMMARY", text, {"day": day}, dedup_key=f"SUMMARY:{day}")
         alerts.flush(self.store)
 
