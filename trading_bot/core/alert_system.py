@@ -1,264 +1,148 @@
 """
-alert_system.py – Console + Telegram alerts for valid setups
+alert_system.py – Telegram alerts with delivery guarantees.
 
-Alert logic:
-  - Fires when the setup STATE changes: bias flip, new signal, score shift ≥10pts,
-    entry price moves ≥0.1%, or setup becomes invalid (sends a cancellation).
-  - A minimum 5-minute guard prevents duplicate sends on the exact same unchanged setup.
-  - No journal blocking. No cooldown beyond 5 min on unchanged setups.
-  - News events are flagged in the message (⚠️) but never block the alert.
+* Every alert is first written to the database outbox with a dedup key, so
+  the same signal/event is never sent twice – not after a restart, and not
+  by a second process.
+* Sending checks Telegram's answer, respects 429 rate limits and retries.
+  Unsent alerts stay in the outbox and are retried on the next cycle.
+* HTML formatting with escaping (the old Markdown messages could be
+  rejected silently by Telegram).
 """
 from __future__ import annotations
+
+import html
 import logging
 import os
-import json
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
+import time
+from datetime import datetime, timezone
+from typing import Optional
+
+from .store import Store
 
 logger = logging.getLogger(__name__)
-DATA_DIR    = Path(__file__).resolve().parent.parent / "data"
-ALERTS_FILE = DATA_DIR / "alerts.json"
-
-# Last alerted state per symbol — used to detect meaningful changes
-_last_state: dict[str, dict] = {}
 
 
-# ── State-change detection ────────────────────────────────────────────────────
-
-def _state_changed(symbol: str, result) -> tuple[bool, str]:
-    """
-    Return (changed, reason).
-    'Changed' means something meaningful is different from the last alert.
-    """
-    prev = _last_state.get(symbol)
-
-    if prev is None:
-        return True, "new signal"
-
-    # Bias flipped (BUY → SELL or vice versa)
-    if prev.get("bias") != result.bias:
-        return True, f"bias flipped {prev.get('bias')} -> {result.bias}"
-
-    # Setup just became valid (was NO_TRADE before)
-    if prev.get("status") != "VALID_TRADE" and result.status == "VALID_TRADE":
-        return True, "setup became valid"
-
-    # Score moved ≥ 10 points (meaningful change in confluence)
-    prev_score = prev.get("score") or 0
-    curr_score = result.quality_score or 0
-    score_diff = curr_score - prev_score
-    if abs(score_diff) >= 10:
-        direction = "▲" if score_diff > 0 else "▼"
-        return True, f"score {direction}{abs(score_diff):+d}pts ({prev_score}→{curr_score})"
-
-    # Entry price moved ≥ 0.1% (new level)
-    prev_entry = prev.get("entry") or 0
-    curr_entry = result.entry or 0
-    if prev_entry and curr_entry:
-        pct = abs(curr_entry - prev_entry) / prev_entry
-        if pct >= 0.001:
-            return True, f"entry moved {pct*100:.2f}%"
-
-    # Nothing meaningful changed — stay silent
-    return False, "unchanged setup"
+def _creds() -> tuple[str, str]:
+    token = os.getenv("TELEGRAM_VALID_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
+    chat = os.getenv("TELEGRAM_VALID_CHAT_ID") or os.getenv("TELEGRAM_CHAT_ID", "")
+    return token, chat
 
 
-def _save_state(symbol: str, result):
-    _last_state[symbol] = {
-        "status":  result.status,
-        "bias":    result.bias,
-        "score":   result.quality_score,
-        "entry":   result.entry,
-        "sent_at": datetime.now(timezone.utc),
-    }
+def telegram_enabled() -> bool:
+    t, c = _creds()
+    return bool(t and c)
 
 
-# ── News event annotation (never blocks) ─────────────────────────────────────
-
-def _news_note(symbol: str) -> str:
-    """Return a ⚠️ warning string if a high-impact event is imminent, else ''."""
-    try:
-        from .news_engine import (
-            split_symbol_currencies, fetch_market_moving_events,
-            get_news_lock, BuiltInCalendarProvider,
-            JsonEconomicCalendarProvider, _CompositeProvider,
-        )
-        from datetime import UTC, datetime as _dt
-        from pathlib import Path as _P
-
-        cal_path = _P(__file__).resolve().parents[1] / "data" / "economic_calendar.json"
-        provider = (
-            _CompositeProvider([JsonEconomicCalendarProvider(cal_path), BuiltInCalendarProvider()])
-            if cal_path.exists() else BuiltInCalendarProvider()
-        )
-        now = _dt.now(UTC)
-        currencies = list(split_symbol_currencies(symbol))
-        events = fetch_market_moving_events(provider=provider, currencies=currencies, current_time=now)
-        lock = get_news_lock(symbol, events, current_time=now)
-        if lock.get("locked"):
-            ev = lock["events"][0]
-            mins = ev["minutes_from_now"]
-            direction = "in" if mins > 0 else "just released"
-            return f"\n⚠️ {ev['event_name']} ({ev['currency']}) {direction} {abs(mins):.0f}min"
-    except Exception:
-        pass
-    return ""
-
-
-# ── Persistence ───────────────────────────────────────────────────────────────
-
-def _save_alert(payload: dict):
-    DATA_DIR.mkdir(exist_ok=True)
-    alerts = []
-    if ALERTS_FILE.exists():
+def send_telegram(text: str, session=None, tries: int = 3) -> tuple[bool, Optional[str]]:
+    token, chat = _creds()
+    if not token or not chat:
+        return False, "telegram not configured"
+    import requests
+    s = session or requests
+    err = None
+    for attempt in range(tries):
         try:
-            alerts = json.loads(ALERTS_FILE.read_text())
-        except Exception:
-            pass
-    alerts.append(payload)
-    ALERTS_FILE.write_text(json.dumps(alerts[-500:], indent=2))
+            r = s.post(f"https://api.telegram.org/bot{token}/sendMessage", timeout=10, json={
+                "chat_id": chat, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True})
+            body = r.json() if r.content else {}
+            if r.status_code == 200 and body.get("ok"):
+                return True, None
+            if r.status_code == 429:
+                wait = int(body.get("parameters", {}).get("retry_after", 5))
+                time.sleep(min(wait, 30))
+                err = f"429 retry_after={wait}"
+                continue
+            err = f"{r.status_code}: {body.get('description', r.text[:200])}"
+            if 400 <= r.status_code < 500:
+                break                     # bad request – retrying will not help
+        except Exception as e:
+            err = str(e)
+        time.sleep(1.5 * (attempt + 1))
+    return False, err
 
 
-def _send_telegram(message: str):
-    token   = os.getenv("TELEGRAM_VALID_BOT_TOKEN") or os.getenv("TELEGRAM_BOT_TOKEN", "")
-    chat_id = os.getenv("TELEGRAM_VALID_CHAT_ID")   or os.getenv("TELEGRAM_CHAT_ID", "")
-    if not token or not chat_id:
-        return
-    try:
-        import requests
-        url = f"https://api.telegram.org/bot{token}/sendMessage"
-        requests.post(url, json={
-            "chat_id": chat_id, "text": message, "parse_mode": "Markdown",
-        }, timeout=8)
-    except Exception as e:
-        logger.warning("Telegram send failed: %s", e)
+def queue(store: Store, kind: str, text: str, payload: dict, symbol: str | None = None,
+          dedup_key: str | None = None) -> Optional[int]:
+    aid = store.add_alert(kind, text, payload, symbol=symbol, dedup_key=dedup_key)
+    if aid is not None:
+        logger.info("ALERT %s %s\n%s", kind, symbol or "", _plain(text))
+    return aid
 
 
-# ── Public API ────────────────────────────────────────────────────────────────
-
-def send_setup_alert(result) -> None:
-    """
-    Fire a Telegram alert when the setup state changes meaningfully.
-    Never blocks on journal history or news — news events are annotated instead.
-    """
-    if result.status not in ("VALID", "VALID_TRADE"):
-        return
-
-    changed, reason = _state_changed(result.symbol, result)
-    if not changed:
-        logger.debug("No change – %s %s (%s)", result.symbol, result.bias, reason)
-        return
-
-    _save_state(result.symbol, result)
-
-    emoji      = "🟢" if result.bias == "BUY" else "🔴"
-    conf_icons = {"ELITE": "⭐⭐⭐", "HIGH": "⭐⭐", "MEDIUM": "⭐", "LOW": ""}
-    news       = _news_note(result.symbol)
-
-    msg = (
-        f"{emoji} *{result.symbol}* – {result.bias}\n"
-        f"Score: *{result.quality_score}/100* {conf_icons.get(result.confidence, '')}\n"
-        f"Entry: `{result.entry}` | SL: `{result.sl}` | TP: `{result.tp}`\n"
-        f"RR: 1:{result.rr}\n"
-        f"✅ {chr(10).join(result.confluences[:6])}"
-        f"{news}"
-    )
-
-    logger.info(
-        "\n" + "="*50 + "\n[%s] " + msg.replace("*","").replace("`","") + "\n" + "="*50,
-        reason,
-    )
-    _send_telegram(msg)
-    _save_alert({
-        "pair":        result.symbol,
-        "bias":        result.bias,
-        "entry":       result.entry,
-        "sl":          result.sl,
-        "tp":          result.tp,
-        "rr":          result.rr,
-        "confidence":  result.confidence,
-        "score":       result.quality_score,
-        "confluences": result.confluences,
-        "timestamp":   result.timestamp,
-        "change":      reason,
-    })
-
-
-def send_ltf_alert(ltf_result) -> None:
-    """
-    Fire a separate Telegram alert for an LTF precision entry.
-    Only fires when RR >= 5 and trigger is genuinely new.
-    """
-    if not ltf_result.found:
-        return
-
-    key = f"LTF_{ltf_result.symbol}_{ltf_result.bias}"
-    prev = _last_state.get(key)
-    now  = datetime.now(timezone.utc)
-
-    if prev:
-        # Only resend LTF alert if entry moved ≥ 0.1% — otherwise stay silent
-        if prev.get("entry") and ltf_result.ltf_entry:
-            pct = abs(ltf_result.ltf_entry - prev["entry"]) / prev["entry"]
-            if pct < 0.001:
-                return
+def flush(store: Store, max_age_minutes: int = 120) -> int:
+    """Send queued alerts. Returns how many were delivered."""
+    if not telegram_enabled():
+        return 0
+    sent = 0
+    now = datetime.now(timezone.utc)
+    for a in store.unsent_alerts():
+        age = (now - datetime.fromisoformat(a["created_at"])).total_seconds() / 60
+        if age > max_age_minutes and a["kind"] in ("SIGNAL",):
+            store.mark_alert(a["id"], False, "expired before delivery")
+            continue
+        ok, err = send_telegram(a["text"])
+        store.mark_alert(a["id"], ok, err)
+        if ok:
+            sent += 1
         else:
-            # No entry to compare yet — guard against immediate re-fire (2 min)
-            elapsed = (now - prev.get("sent_at", now)).total_seconds()
-            if elapsed < 120:
-                return
-
-    _last_state[key] = {"entry": ltf_result.ltf_entry, "sent_at": now}
-
-    emoji = "🟢" if ltf_result.bias == "BUY" else "🔴"
-    # Build top confluences line (skip HTF TP prefix line, show SMC hits)
-    conf_lines = ltf_result.confluences[1:-1] if len(ltf_result.confluences) > 2 else ltf_result.confluences
-    msg = (
-        f"⚡ *{ltf_result.symbol}* – {ltf_result.bias} \\[LTF PRECISION\\]\n"
-        f"Score: *{ltf_result.score}/100* ({ltf_result.confidence})\n"
-        f"Entry: `{ltf_result.ltf_entry}` | SL: `{ltf_result.ltf_sl}` | TP: `{ltf_result.ltf_tp}`\n"
-        f"RR: *1:{ltf_result.ltf_rr}* {emoji}  _(HTF was 1:{ltf_result.htf_rr})_\n"
-        f"✅ {chr(10).join(conf_lines)}"
-    )
-
-    logger.info(
-        "\n" + "="*50
-        + f"\n[LTF] {ltf_result.symbol} {ltf_result.bias}"
-        + f" | score={ltf_result.score} | RR=1:{ltf_result.ltf_rr}\n" + "="*50
-    )
-    _send_telegram(msg)
-    _save_alert({
-        "type":        "LTF",
-        "pair":        ltf_result.symbol,
-        "bias":        ltf_result.bias,
-        "entry":       ltf_result.ltf_entry,
-        "sl":          ltf_result.ltf_sl,
-        "tp":          ltf_result.ltf_tp,
-        "rr":          ltf_result.ltf_rr,
-        "htf_rr":      ltf_result.htf_rr,
-        "score":       ltf_result.score,
-        "confidence":  ltf_result.confidence,
-        "confluences": ltf_result.confluences,
-        "timestamp":   now.isoformat(),
-    })
+            logger.warning("Telegram delivery failed (%s): %s", a["kind"], err)
+    return sent
 
 
-def send_invalidation_alert(symbol: str, prev_bias: str, reason: str = "") -> None:
-    """
-    Notify Telegram when a previously valid setup is no longer valid.
-    Called by market_monitor when a symbol drops from VALID_TRADE to NO_TRADE.
-    """
-    prev = _last_state.get(symbol)
-    if not prev or prev.get("status") != "VALID_TRADE":
-        return  # wasn't valid before, nothing to cancel
+def _plain(text: str) -> str:
+    import re
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
-    _last_state[symbol] = {"status": "NO_TRADE", "bias": None, "score": 0,
-                            "entry": None, "sent_at": datetime.now(timezone.utc)}
 
-    msg = (
-        f"❌ *{symbol}* – {prev_bias} setup *INVALIDATED*\n"
-        f"Previous entry: `{prev.get('entry')}` | Score was: {prev.get('score')}\n"
-        + (f"Reason: {reason}" if reason else "Setup conditions no longer met")
-    )
-    logger.info("INVALIDATED – %s %s: %s", symbol, prev_bias, reason)
-    _send_telegram(msg)
+def _e(x) -> str:
+    return html.escape(str(x))
+
+
+def _fmt_time(iso: str) -> str:
+    try:
+        return datetime.fromisoformat(iso).strftime("%a %H:%M UTC")
+    except Exception:
+        return iso
+
+
+def signal_text(sig: dict, sizing: dict | None, news: list[dict], news_status: str) -> str:
+    icon = "🟢" if sig["bias"] == "BUY" else "🔴"
+    lines = [
+        f"{icon} <b>{_e(sig['symbol'])} {_e(sig['bias'])} LIMIT</b> · score {sig['score']} ({_e(sig['confidence'])})",
+        f"Entry <code>{sig['entry']}</code> | SL <code>{sig['sl']}</code> | TP <code>{sig['tp']}</code> (1:{sig['rr']})",
+    ]
+    if sizing:
+        lots = f" → ~{sizing['lots']} lots" if sizing.get("lots") else ""
+        note = f" ({_e(sizing['note'])})" if sizing.get("note") else ""
+        lines.append(f"Risk ${sizing['risk_amount']:,.0f}{lots}{note}")
+    lines.append(f"Sweep: {_e(sig['sweep_kind'])} @ {sig['sweep_level']:.5g} · BOS {sig['bos_level']:.5g}")
+    lines.append(f"Valid until {_fmt_time(sig['expires_at'])} · {_e(sig['session'])}")
+    if news:
+        ev = news[0]
+        lines.append(f"⚠️ {_e(ev['event'])} ({_e(ev['currency'])}) {ev['minutes_from_now']:+d} min")
+    elif news_status != "ok":
+        lines.append("⚠️ news calendar unavailable – check before entering")
+    lines.append(f"<i>id {sig['signal_id']}</i>")
+    return "\n".join(lines)
+
+
+_EVENT_TEXT = {
+    "FILLED": ("📥", "order filled"),
+    "R1": ("🔔", "+1R reached – consider moving SL to breakeven"),
+    "R2": ("💰", "+2R reached – consider partial profit"),
+    "BE_MOVED": ("🛡️", "stop moved to breakeven"),
+    "WIN": ("✅", "TARGET HIT"),
+    "LOSS": ("❌", "STOP HIT"),
+    "BE": ("➖", "closed at breakeven"),
+    "EXPIRED": ("⌛", "order expired unfilled – cancel it"),
+    "MISSED": ("🏃", "target reached before fill – cancel the order"),
+}
+
+
+def event_text(trade: dict, ev: dict) -> str:
+    icon, label = _EVENT_TEXT.get(ev["type"], ("📌", ev["type"]))
+    extra = f" ({ev['r']:+.2f}R)" if "r" in ev else ""
+    return (f"{icon} <b>{_e(trade['symbol'])} {_e(trade['bias'])}</b> – {_e(label)}{extra}\n"
+            f"Entry <code>{trade['entry']}</code> | SL <code>{trade.get('sl_current', trade['sl'])}</code> | "
+            f"TP <code>{trade['tp']}</code>\n<i>id {trade['signal_id']}</i>")

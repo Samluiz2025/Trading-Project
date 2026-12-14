@@ -1,311 +1,233 @@
 """
-main.py — Trading Intelligence Platform API
-Run:  python -m uvicorn trading_bot.api.main:app --reload --port 8000
+main.py – dashboard API (READ-ONLY).
+
+The API never sends alerts and never writes trades: the scanner (run_bot.py)
+is the only process that does. The dashboard shows the scanner's latest
+snapshot from the database, so page loads are instant and cost no API calls.
+
+Run:  python -m uvicorn trading_bot.api.main:app --port 8000
 """
 from __future__ import annotations
+
 import json
 import logging
-import os
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Optional
 
 from fastapi import FastAPI, Query
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
 
-from trading_bot.core.data_fetcher import fetch_all_timeframes, fetch_ohlcv
-from trading_bot.core.strategy_strict_liquidity import analyze, APPROVED_SYMBOLS
-from trading_bot.core.alert_system import send_setup_alert
+from trading_bot.config import Settings
+from trading_bot.core import dashboard, strategy
+from trading_bot.core.data_fetcher import MarketData
+from trading_bot.core.instrument_universe import APPROVED_SYMBOLS, normalize_instrument_symbol
+from trading_bot.core.lifecycle import OPEN_STATES, outcome_label
+from trading_bot.core.news import NewsCalendar
 from trading_bot.core.performance_tracker import compute_performance
-from trading_bot.core.journal import load_journal
+from trading_bot.core.store import Store
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Trading Intelligence Platform", version="2.0.0")
+app = FastAPI(title="Trading Intelligence Platform", version="3.0.0")
+app.add_middleware(CORSMiddleware, allow_origins=["http://localhost:8000", "http://127.0.0.1:8000"],
+                   allow_methods=["GET"], allow_headers=["*"])
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ── Paths ─────────────────────────────────────────────────────────────────────
-BASE_DIR     = Path(__file__).resolve().parent.parent.parent
+BASE_DIR = Path(__file__).resolve().parent.parent.parent
 FRONTEND_DIR = BASE_DIR / "frontend"
-DATA_DIR     = BASE_DIR / "trading_bot" / "data"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+BACKTEST_SUMMARY = BASE_DIR / "backtest_results" / "summary.json"
+SETTINGS = Settings.from_env()
 
-JOURNAL_FILE  = DATA_DIR / "trade_journal.json"
-ALERTS_FILE   = DATA_DIR / "alerts.json"
-
-# ── In-memory scan cache ──────────────────────────────────────────────────────
-_scan_cache: dict = {"symbols": [], "updated_at": None}
-_daily_count: int = 0
+_store: Store | None = None
 
 
-def _load_json(path: Path, default):
-    try:
-        if path.exists():
-            return json.loads(path.read_text())
-    except Exception:
-        pass
-    return default
+def store() -> Store:
+    global _store
+    if _store is None:
+        _store = Store()
+    return _store
 
 
-def _save_json(path: Path, data):
-    try:
-        path.write_text(json.dumps(data, indent=2, default=str))
-    except Exception as e:
-        logger.error("Failed to save %s: %s", path, e)
-
-
-def _run_analysis(symbol: str, source: str = "auto") -> dict:
-    """Run full MTF analysis for one symbol. Returns serialisable dict."""
-    try:
-        tfs = fetch_all_timeframes(symbol, source)
-        result = analyze(
-            symbol   = symbol,
-            df_daily = tfs.get("daily"),
-            df_h4    = tfs.get("h4"),
-            df_h1    = tfs.get("h1"),
-            df_m15   = tfs.get("m15"),
-            daily_count = _daily_count,
-        )
-        d = result.to_dict()
-        d["source"] = source
-        # Build checklist from confluences + missing
-        checklist = [{"name": c, "ok": True,  "detail": ""} for c in (result.confluences or [])]
-        checklist += [{"name": m, "ok": False, "detail": ""} for m in (result.missing   or [])]
-        d["analysis_context"] = {
-            "checklist": checklist,
-            "session":   {"session": result.session},
-            "regime":    {"regime": "trending" if (result.adx or 0) >= 18 else "ranging"},
-            "order_block": {"confirmed": False},
-            "fvg": {"confirmed": False},
-            "inducement": {"confirmed": False},
-        }
-        d["timeframes"] = {
-            "daily": {"bias": result.daily_bias, "latest_price": result.latest_price},
-            "h1":    {"bias": result.h1_bias,    "latest_price": result.latest_price},
-        }
-        d["chart_overlays"] = {}
-        d["risk_reward_ratio"] = result.rr
-        d["final_bias"] = result.bias or result.daily_bias or "NEUTRAL"
-        # Map status for frontend; fire Telegram alert on valid trades
-        if d.get("status") == "VALID_TRADE":
-            d["final_bias"] = result.bias or "NEUTRAL"
-            send_setup_alert(result)
-        d["stalker"] = {
-            "state": _stalk_state(result),
-            "score": result.quality_score,
-        }
-        d["tier"]          = _tier(result)
-        d["ranking_score"] = result.quality_score
-        d["rank"]          = "-"
-        return d
-    except Exception as e:
-        logger.error("Analysis failed for %s: %s", symbol, e)
-        return {
-            "status": "ERROR", "symbol": symbol, "message": str(e),
-            "final_bias": "NEUTRAL", "daily_bias": "-", "h1_bias": "-",
-            "latest_price": None, "confidence": "LOW", "source": source,
-            "stalker": {"state": "error", "score": 0},
-            "tier": "C", "ranking_score": 0, "rank": "-",
-            "analysis_context": {"checklist": [], "session": {}, "regime": {}},
-        }
-
-
-def _stalk_state(r) -> str:
-    if r.status == "VALID_TRADE":  return "valid"
-    if (r.quality_score or 0) >= 45: return "near_valid"
-    if (r.quality_score or 0) >= 25: return "developing"
-    return "watching"
-
-
-def _tier(r) -> str:
-    s = r.quality_score or 0
-    if s >= 80: return "A"
-    if s >= 65: return "B"
-    if s >= 45: return "C"
-    return "D"
-
-
-# ── Static files ──────────────────────────────────────────────────────────────
 if FRONTEND_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(FRONTEND_DIR)), name="static")
 
 
-# ── Routes ────────────────────────────────────────────────────────────────────
+def _snapshot() -> dict:
+    return store().get("snapshot") or {"symbols": [], "updated_at": None}
+
+
+def _journal_row(t: dict) -> dict:
+    return {**t, "timestamp": t.get("signal_time"), "outcome": outcome_label(t.get("status", "")),
+            "result": outcome_label(t.get("status", "")), "rr_achieved": t.get("r_net"),
+            "closed_at": t.get("exit_time"), "strategy": t.get("strategy") or "SMC Sweep + BOS"}
+
 
 @app.get("/", response_class=HTMLResponse)
 def root():
     idx = FRONTEND_DIR / "index.html"
-    if idx.exists():
-        return HTMLResponse(idx.read_text())
-    return HTMLResponse("<h2>Frontend not found. Place index.html in /frontend/</h2>")
+    return HTMLResponse(idx.read_text(encoding="utf-8") if idx.exists() else "<h2>frontend/index.html missing</h2>")
 
 
 @app.get("/data")
-def get_data(
-    symbol:   str = Query(default="EURUSD"),
-    interval: str = Query(default="1h"),
-    source:   str = Query(default="auto"),
-    lite:     str = Query(default="false"),
-):
-    sym = symbol.upper()
-    data = _run_analysis(sym, source)
-    return JSONResponse(content=data)
+def get_data(symbol: str = Query("EURUSD"), source: str = Query("auto"),
+             interval: str = Query("1h"), lite: str = Query("false")):
+    """On-demand analysis of one symbol for the chart panel. Never alerts."""
+    sym = normalize_instrument_symbol(symbol)
+    try:
+        md = MarketData([sym], source, SETTINGS.runtime.history_days_m15, SETTINGS.runtime.history_days_h1)
+        md.refresh()
+        b = md.bundle(sym)
+        if b is None:
+            return JSONResponse({"status": "ERROR", "symbol": sym, "message": md.errors.get(sym, "no data"),
+                                 "final_bias": "NEUTRAL", "stalker": {"state": "error", "score": 0},
+                                 "analysis_context": {"checklist": []}})
+        st = strategy.run(b, SETTINGS.strategy)
+        active = next(iter(store().trades(statuses=OPEN_STATES, symbol=sym)), None)
+        return JSONResponse(dashboard.row(st, active, source, b.is_stale, b.is_mock))
+    except Exception as e:
+        logger.exception("analysis failed for %s", sym)
+        return JSONResponse({"status": "ERROR", "symbol": sym, "message": str(e), "final_bias": "NEUTRAL",
+                             "stalker": {"state": "error", "score": 0}, "analysis_context": {"checklist": []}})
 
 
 @app.get("/watchlist")
-def get_watchlist(
-    source: str = Query(default="auto"),
-    fast:   str = Query(default="false"),
-):
-    global _scan_cache
-    symbols = []
-    for sym in APPROVED_SYMBOLS:
-        d = _run_analysis(sym, source)
-        d["symbol"] = sym
-        symbols.append(d)
-
-    # Rank by quality_score
-    symbols.sort(key=lambda x: x.get("ranking_score", 0), reverse=True)
-    for i, s in enumerate(symbols, 1):
-        s["rank"] = f"#{i}"
-
-    _scan_cache = {"symbols": symbols, "updated_at": datetime.now(timezone.utc).isoformat()}
-    return JSONResponse(content=_scan_cache)
+def get_watchlist(source: str = Query("auto"), fast: str = Query("false")):
+    snap = _snapshot()
+    if not snap["symbols"]:
+        snap = {**snap, "message": "Scanner not running yet – start run_bot.py"}
+    return JSONResponse(snap)
 
 
 @app.get("/scan-report")
-def get_scan_report(
-    source:  str = Query(default="auto"),
-    broader: str = Query(default="false"),
-    fast:    str = Query(default="false"),
-):
-    syms = _scan_cache.get("symbols", [])
-    if not syms:
-        # quick scan
-        syms = []
-        for sym in APPROVED_SYMBOLS:
-            d = _run_analysis(sym, source)
-            d["symbol"] = sym
-            syms.append(d)
-
-    valid      = [s for s in syms if s.get("status") == "VALID_TRADE"]
-    near_valid = [s for s in syms if s.get("stalker",{}).get("state") == "near_valid"]
-    developing = [s for s in syms if s.get("stalker",{}).get("state") == "developing"]
-    return JSONResponse({"valid": valid, "near_valid": near_valid, "developing": developing})
+def get_scan_report(source: str = Query("auto"), broader: str = Query("false"), fast: str = Query("false")):
+    syms = _snapshot()["symbols"]
+    pick = lambda st: [s for s in syms if s.get("stalker", {}).get("state") == st]
+    return JSONResponse({"valid": pick("valid"), "near_valid": pick("near_valid"), "developing": pick("developing")})
 
 
 @app.get("/journal")
-def get_journal(
-    limit:    int = Query(default=50),
-    pair:     str = Query(default=""),
-    strategy: str = Query(default=""),
-    result:   str = Query(default=""),
-    quality:  str = Query(default=""),
-    month:    str = Query(default=""),
-):
-    entries = _load_json(JOURNAL_FILE, [])
-    if pair:     entries = [e for e in entries if e.get("symbol","").upper() == pair.upper()]
-    if strategy: entries = [e for e in entries if strategy.lower() in str(e.get("strategy","")).lower()]
-    if result:   entries = [e for e in entries if str(e.get("result","")).upper() == result.upper()]
-    wins   = sum(1 for e in entries if str(e.get("result","")).upper() == "WIN")
-    losses = sum(1 for e in entries if str(e.get("result","")).upper() == "LOSS")
-    closed = sum(1 for e in entries if e.get("status") in ("WIN","LOSS","closed"))
-    wr     = round(wins/(wins+losses)*100, 1) if (wins+losses) > 0 else 0
+def get_journal(limit: int = Query(50), pair: str = Query(""), strategy_: str = Query("", alias="strategy"),
+                result: str = Query(""), include_legacy: bool = Query(False),
+                quality: str = Query(""), month: str = Query("")):
+    entries = [_journal_row(t) for t in store().trades(include_legacy=include_legacy)
+               if t.get("status") != "SKIPPED"]
+    if pair:
+        entries = [e for e in entries if e.get("symbol", "").upper() == pair.upper()]
+    if result:
+        entries = [e for e in entries if e["outcome"] == result.upper()]
+    wins = sum(1 for e in entries if e["outcome"] == "WIN")
+    losses = sum(1 for e in entries if e["outcome"] == "LOSS")
     return JSONResponse({
         "entries": entries[-limit:],
-        "summary": {
-            "count": len(entries), "closed": closed,
-            "wins": wins, "losses": losses, "win_rate": wr,
-        },
-        "filters": {"pair": pair, "strategy": strategy, "result": result},
+        "summary": {"count": len(entries), "closed": wins + losses, "wins": wins, "losses": losses,
+                    "win_rate": round(100 * wins / (wins + losses), 1) if wins + losses else 0},
+        "filters": {"pair": pair, "strategy": strategy_, "result": result},
     })
 
 
 @app.get("/alerts")
-def get_alerts(limit: int = Query(default=30)):
-    alerts = _load_json(ALERTS_FILE, [])
-    return JSONResponse({"entries": alerts[-limit:]})
+def get_alerts(limit: int = Query(30)):
+    rows = store().alerts(limit)
+    entries = [{**a["payload"], "type": a["kind"], "pair": a["symbol"], "text": a["text"],
+                "sent": bool(a["sent"]), "timestamp": a["created_at"]} for a in rows]
+    return JSONResponse({"entries": entries})
 
 
 @app.get("/performance")
-def get_performance():
-    entries     = load_journal()          # normalised — handles old + new entry formats
-    perf        = compute_performance(entries)
-    scanner     = _scan_cache
-    valid_count = len([s for s in scanner.get("symbols", []) if s.get("status") == "VALID_TRADE"])
+def get_performance(include_legacy: bool = Query(False)):
+    trades = [t for t in store().trades(include_legacy=include_legacy) if t.get("status") != "SKIPPED"]
+    perf = compute_performance(trades)
+    snap, health = _snapshot(), store().get("health") or {}
+    valid = [s for s in snap["symbols"] if s.get("status") == "VALID_TRADE"]
     return JSONResponse({
-        "total_trades":   len(entries),
-        "closed_trades":  perf["total_trades"],
-        "open_trades":    perf["open"],
-        "wins":           perf["wins"],
-        "losses":         perf["losses"],
-        "win_rate":       perf["win_rate_pct"],
-        "profit_factor":  perf["profit_factor"],
-        "avg_rr_win":     perf["avg_rr_win"],
-        "current_streak": perf["current_streak"],
-        "per_pair":       perf["per_pair"],
-        "per_strategy":   perf["per_strategy"],
-        "per_session":    perf["per_session"],
-        "recent_trades":  perf["recent_trades"],
-        "scan_diagnostics": {
-            "evaluated_symbols":  len(APPROVED_SYMBOLS),
-            "valid_candidates":   valid_count,
-            "selected_candidates": [s for s in scanner.get("symbols", []) if s.get("status") == "VALID_TRADE"],
-        },
-        "scanner_health": {
-            "status":              "healthy" if scanner.get("updated_at") else "idle",
-            "last_successful_scan": scanner.get("updated_at", "-"),
-            "total_symbols":       len(APPROVED_SYMBOLS),
-            "completed_symbols":   len(scanner.get("symbols", [])),
-        },
+        "total_trades": len(trades), "closed_trades": perf["total_trades"], "open_trades": perf["open"],
+        "wins": perf["wins"], "losses": perf["losses"], "win_rate": perf["win_rate_pct"],
+        "profit_factor": perf["profit_factor"], "avg_rr_win": perf["avg_rr_win"],
+        "expectancy_r": perf["expectancy_r"], "total_r": perf["total_r"], "max_drawdown_r": perf["max_drawdown_r"],
+        "current_streak": perf["current_streak"], "per_pair": perf["per_pair"],
+        "per_strategy": perf["per_strategy"], "per_session": perf["per_session"],
+        "recent_trades": perf["recent_trades"],
+        "scan_diagnostics": {"evaluated_symbols": len(snap["symbols"]), "valid_candidates": len(valid),
+                             "selected_candidates": valid},
+        "scanner_health": {"status": "healthy" if health else "idle",
+                           "last_successful_scan": health.get("last_cycle_at", "-"),
+                           "total_symbols": health.get("symbols", 0),
+                           "completed_symbols": health.get("evaluated", 0)},
+        "backtest": _backtest_summary(),
     })
+
+
+def _backtest_summary():
+    try:
+        return json.loads(BACKTEST_SUMMARY.read_text())
+    except Exception:
+        return None
+
+
+@app.get("/backtest")
+def get_backtest():
+    return JSONResponse(_backtest_summary() or {"message": "Run: python backtest.py --data <folder>"})
 
 
 @app.get("/status")
 def get_status():
-    scanner = _scan_cache
-    syms = scanner.get("symbols", [])
-    valid = [s for s in syms if s.get("status") == "VALID_TRADE"]
+    h = store().get("health") or {}
+    last = h.get("last_cycle_at")
+    age = None
+    if last:
+        age = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() / 60
+    healthy = age is not None and age < 35
     return JSONResponse({
-        "status": "ok",
+        "status": "ok" if healthy else ("stale" if last else "idle"),
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "forward_test": {"enabled": False, "name": "Live Monitoring", "mode_label": "OFF"},
-        "scanner_health": {
-            "status": "healthy" if syms else "idle",
-            "total_symbols": len(APPROVED_SYMBOLS),
-            "completed_symbols": len(syms),
-            "last_progress_at": scanner.get("updated_at", "-"),
-        },
+        "scanner_health": {"status": "healthy" if healthy else ("stale" if last else "idle"),
+                           "total_symbols": h.get("symbols", 0), "completed_symbols": h.get("evaluated", 0),
+                           "last_progress_at": last or "-", "minutes_since_scan": round(age, 1) if age else None,
+                           "stale_symbols": h.get("stale", []), "data_errors": h.get("data_errors", {}),
+                           "telegram": h.get("telegram"), "news": h.get("news")},
     })
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
 
 
 @app.get("/news")
-def get_news(symbol: str = Query(default="EURUSD")):
-    return JSONResponse({
-        "symbol": symbol,
-        "configured": False,
-        "message": "News feed not configured. Add economic_calendar.json to enable.",
-        "pair_news_bias": "NEUTRAL",
-        "news_lock": {"locked": False},
-        "events": [],
-        "headlines": [],
-    })
+def get_news(symbol: str = Query("EURUSD")):
+    cal = NewsCalendar()
+    events = cal.upcoming(symbol)
+    now = datetime.now(timezone.utc)
+    near = cal.events_near(symbol, now, SETTINGS.runtime.news_window_minutes)
+    return JSONResponse({"symbol": symbol, "configured": cal.status() == "ok", "pair_news_bias": "NEUTRAL",
+                         "news_lock": {"locked": bool(near), "events": near},
+                         "events": [{**e, "event_name": e["event"], "market_moving": True} for e in events],
+                         "headlines": []})
 
 
+@app.get("/chart_data")
+def get_chart_data(symbol: str = Query("EURUSD"), interval: str = Query("1h"),
+                   source: str = Query("auto"), limit: int = Query(100)):
+    sym = normalize_instrument_symbol(symbol)
+    md = MarketData([sym], source)
+    md.refresh()
+    b = md.bundle(sym)
+    if b is None:
+        return JSONResponse({"error": "No data", "candles": []})
+    df = {"15m": b.m15, "1h": b.h1, "4h": b.h4, "1d": b.d}.get(interval, b.h1).tail(limit)
+    candles = [{"time": ts.isoformat(), "open": float(r.open), "high": float(r.high),
+                "low": float(r.low), "close": float(r.close)} for ts, r in df.iterrows()]
+    return JSONResponse({"symbol": sym, "interval": interval, "candles": candles})
+
+
+# ── panels of the old dashboard whose v2 back-ends were removed ─────────────
 @app.get("/forward-test")
-def get_forward_test(limit: int = Query(default=25), week_only: str = Query(default="false")):
-    return JSONResponse({"entries": [], "summary": {"count": 0, "closed": 0, "open": 0,
-                                                      "wins": 0, "losses": 0, "win_rate": 0,
-                                                      "total_r": 0, "average_r": 0}})
+def get_forward_test(limit: int = Query(25), week_only: str = Query("false")):
+    return JSONResponse({"entries": [], "summary": {"count": 0, "closed": 0, "open": 0, "wins": 0, "losses": 0,
+                                                    "win_rate": 0, "total_r": 0, "average_r": 0}})
 
 
 @app.get("/strategy-lab")
@@ -314,20 +236,21 @@ def get_strategy_lab():
 
 
 @app.get("/broker-drafts")
-def get_broker_drafts(limit: int = Query(default=25)):
+def get_broker_drafts(limit: int = Query(25)):
     return JSONResponse({"entries": [], "summary": {"count": 0, "active": 0, "closed": 0}})
 
 
 @app.get("/execution-control")
 def get_execution_control():
-    return JSONResponse({"enabled": False, "draft_only": True, "kill_switch": False,
-                          "strategy_freeze": False, "max_open_positions": 3,
-                          "current_open_positions": 0, "daily_closed_r": 0,
-                          "max_daily_loss_r": 3, "hard_block_reasons": []})
+    r = SETTINGS.risk
+    return JSONResponse({"enabled": False, "draft_only": True, "kill_switch": False, "strategy_freeze": False,
+                         "max_open_positions": r.max_open_trades,
+                         "current_open_positions": len(store().trades(statuses=OPEN_STATES)),
+                         "daily_closed_r": 0, "max_daily_loss_r": r.max_daily_loss_r, "hard_block_reasons": []})
 
 
 @app.get("/execution-scorecards")
-def get_execution_scorecards(days: int = Query(default=7)):
+def get_execution_scorecards(days: int = Query(7)):
     return JSONResponse({"daily": [], "promotion_history": [], "summary": {}})
 
 
@@ -336,43 +259,6 @@ def get_digital_twin():
     return JSONResponse({"digital_twin": {}})
 
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat()}
-
-
-# ── Legacy endpoints (from original main.py) ─────────────────────────────────
-@app.get("/bias")
-def get_bias(symbol: str = "BTCUSDT", interval: str = "1h", source: str = "auto"):
-    tfs = fetch_all_timeframes(symbol, source)
-    result = analyze(symbol, tfs["daily"], tfs["h4"], tfs["h1"], tfs["m15"])
-    return result.to_dict()
-
-
-@app.get("/setup")
-def get_setup(symbol: str = "BTCUSDT", interval: str = "1h", source: str = "auto"):
-    tfs = fetch_all_timeframes(symbol, source)
-    result = analyze(symbol, tfs["daily"], tfs["h4"], tfs["h1"], tfs["m15"])
-    return result.to_dict()
-
-
-@app.get("/chart_data")
-def get_chart_data(
-    symbol: str = Query(default="BTCUSDT"),
-    interval: str = Query(default="1h"),
-    source: str = Query(default="auto"),
-    limit: int = Query(default=100),
-):
-    df = fetch_ohlcv(symbol, interval, source, limit)
-    if df is None:
-        return JSONResponse({"error": "No data", "candles": []})
-    candles = []
-    for ts, row in df.iterrows():
-        candles.append({
-            "time":  ts.isoformat(),
-            "open":  round(float(row["open"]), 6),
-            "high":  round(float(row["high"]), 6),
-            "low":   round(float(row["low"]),  6),
-            "close": round(float(row["close"]),6),
-        })
-    return JSONResponse({"symbol": symbol, "interval": interval, "candles": candles})
+@app.get("/symbols")
+def get_symbols():
+    return JSONResponse({"symbols": APPROVED_SYMBOLS})

@@ -597,11 +597,11 @@
 
   <!-- HEADER -->
   <header>
-    <div class="logo">TIP<span>v2</span></div>
+    <div class="logo">TIP<span>v3</span></div>
     <div class="header-controls">
       <select id="sourceSelect">
         <option value="auto">Auto Source</option>
-        <option value="binance">Binance</option>
+        <option value="mt5">MT5 (broker)</option>
         <option value="yfinance">Yahoo Finance</option>
         <option value="mock">Mock (offline)</option>
       </select>
@@ -611,7 +611,7 @@
     <div class="header-status">
       <div class="dot"></div>
       <span id="lastUpdate">–</span>
-      <span id="dailyCap" style="color:var(--accent-yellow)">0/5 setups</span>
+      <span id="dailyCap" style="color:var(--accent-yellow)">–</span>
     </div>
   </header>
 
@@ -639,7 +639,7 @@
 
     <div class="card" id="confMapCard">
       <div class="card-header">
-        <span class="card-title">Confluence Map</span>
+        <span class="card-title">Rule Checklist</span>
         <span id="confScore" style="font-family:var(--font-mono);font-size:12px;color:var(--text-muted)">–</span>
       </div>
       <div class="card-body">
@@ -655,8 +655,8 @@
       <div class="perf-grid" id="perfGrid">
         <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Win Rate</div></div>
         <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Trades</div></div>
-        <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Profit Factor</div></div>
-        <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Streak</div></div>
+        <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Avg per Trade</div></div>
+        <div class="perf-stat"><div class="perf-stat-val" style="color:var(--text-muted)">–</div><div class="perf-stat-label">Total</div></div>
       </div>
     </div>
     <div class="panel-section">
@@ -674,23 +674,21 @@
 <!-- TradingView -->
 <script src="https://s3.tradingview.com/tv.js"></script>
 <script>
-let currentSymbol = 'GBPUSD';
-let currentSource = 'auto';
-let tvWidget = null;
-let watchlistData = {};
-
-const PAIRS = ['ETHUSDT','GBPUSD','EURUSD','BTCUSDT','XAUUSD','NAS100','USDCHF','USDJPY'];
+let currentSymbol = 'EURUSD';
+let PAIRS = ['EURUSD','GBPUSD','USDJPY','XAUUSD','NAS100','US30','GER40','BTCUSDT'];
 
 const TV_SYMBOL_MAP = {
-  'GBPUSD':'FX:GBPUSD','EURUSD':'FX:EURUSD','USDCHF':'FX:USDCHF',
-  'USDJPY':'FX:USDJPY','XAUUSD':'OANDA:XAUUSD','NAS100':'NASDAQ:NDX',
-  'BTCUSDT':'BINANCE:BTCUSDT','ETHUSDT':'BINANCE:ETHUSDT'
+  XAUUSD:'OANDA:XAUUSD', XAGUSD:'OANDA:XAGUSD', USOIL:'OANDA:WTICOUSD',
+  NAS100:'OANDA:NAS100USD', SP500:'OANDA:SPX500USD', US30:'OANDA:US30USD',
+  GER40:'OANDA:DE30EUR', UK100:'OANDA:UK100GBP', JPN225:'OANDA:JP225USD',
+  BTCUSDT:'BINANCE:BTCUSDT', ETHUSDT:'BINANCE:ETHUSDT', SOLUSDT:'BINANCE:SOLUSDT'
 };
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+const fmtR = r => (r === null || r === undefined) ? '–' : (r >= 0 ? '+' : '') + Number(r).toFixed(2) + 'R';
 
-// ── Build sidebar ──────────────────────────────────────────────────────────
+// ── Sidebar ────────────────────────────────────────────────────────────────
 function buildSidebar() {
-  const list = document.getElementById('pairList');
-  list.innerHTML = PAIRS.map(p => `
+  document.getElementById('pairList').innerHTML = PAIRS.map(p => `
     <div class="pair-item ${p===currentSymbol?'active':''}" onclick="selectPair('${p}')" id="pair-${p}">
       <span class="pair-name">${p}</span>
       <div class="pair-meta">
@@ -701,81 +699,69 @@ function buildSidebar() {
 }
 
 function updateSidebarItem(symbol, data) {
-  const biasEl  = document.getElementById('bias-' + symbol);
+  const biasEl = document.getElementById('bias-' + symbol);
   const scoreEl = document.getElementById('score-' + symbol);
   if (!biasEl || !scoreEl) return;
-  const bias = (data.bias || data.confluence_detail?.bias || 'NEUTRAL').toUpperCase();
-  const score = data.confluence_score || data.quality_score || 0;
-  biasEl.textContent = bias;
-  biasEl.className = 'pair-bias ' + (bias==='BUY'?'bias-buy':bias==='SELL'?'bias-sell':'bias-neutral');
-  const color = score>=72 ? 'var(--accent-green)' : score>=50 ? 'var(--accent-yellow)' : 'var(--accent-red)';
+  const active = data.status === 'VALID_TRADE';
+  const label = active ? (data.bias || '').toUpperCase()
+              : data.data_stale ? 'STALE'
+              : ({BULLISH:'BULL', BEARISH:'BEAR'}[data.daily_bias] || 'NEUTRAL');
+  const score = data.quality_score || 0;
+  biasEl.textContent = label;
+  biasEl.className = 'pair-bias ' + (label==='BUY'||label==='BULL' ? 'bias-buy' : label==='SELL'||label==='BEAR' ? 'bias-sell' : 'bias-neutral');
+  const color = active ? 'var(--accent-green)' : score >= 50 ? 'var(--accent-yellow)' : 'var(--text-muted)';
   scoreEl.style.width = score + '%';
   scoreEl.style.background = color;
 }
 
-// ── TradingView Widget ─────────────────────────────────────────────────────
+// ── TradingView chart ──────────────────────────────────────────────────────
 function loadChart(symbol) {
-  const tvSym = TV_SYMBOL_MAP[symbol] || symbol;
+  const tvSym = TV_SYMBOL_MAP[symbol] || ('FX:' + symbol);
   document.getElementById('tv-widget').innerHTML = '';
   if (typeof TradingView !== 'undefined') {
     new TradingView.widget({
-      container_id: 'tv-widget',
-      symbol: tvSym,
-      interval: '60',
-      timezone: 'Etc/UTC',
-      theme: 'dark',
-      style: '1',
-      locale: 'en',
-      toolbar_bg: '#0b0f1e',
-      enable_publishing: false,
-      hide_top_toolbar: false,
-      hide_legend: false,
-      save_image: false,
-      backgroundColor: '#050810',
-      gridColor: 'rgba(61,159,255,0.05)',
-      width: '100%',
-      height: 280,
+      container_id: 'tv-widget', symbol: tvSym, interval: '15', timezone: 'Etc/UTC', theme: 'dark',
+      style: '1', locale: 'en', toolbar_bg: '#0b0f1e', enable_publishing: false, hide_top_toolbar: false,
+      hide_legend: false, save_image: false, backgroundColor: '#050810',
+      gridColor: 'rgba(61,159,255,0.05)', width: '100%', height: 280,
     });
+  } else {
+    document.getElementById('tv-widget').innerHTML = '<div style="padding:40px;color:var(--text-muted);font-size:12px">Chart unavailable (TradingView could not load)</div>';
   }
-  document.getElementById('chartTitle').textContent = `${symbol} — H1`;
+  document.getElementById('chartTitle').textContent = `${symbol} — M15`;
 }
 
-// ── Render setup card ──────────────────────────────────────────────────────
+// ── Setup card ─────────────────────────────────────────────────────────────
 function renderSetupCard(data) {
   const container = document.getElementById('setupCardContainer');
   const rrDisplay = document.getElementById('rr-display');
-  const isValid   = data.status === 'VALID';
-  const isBuy     = (data.bias || '').toUpperCase() === 'BUY';
-  const score     = data.quality_score || 0;
-
-  rrDisplay.innerHTML = isValid
-    ? `<span class="rr-badge">1:${data.rr || '?'} RR</span>`
-    : '';
+  const isValid = data.status === 'VALID_TRADE';
+  const isBuy = (data.bias || '').toUpperCase() === 'BUY';
+  const score = data.quality_score || 0;
+  rrDisplay.innerHTML = isValid ? `<span class="rr-badge">1:${data.rr || '?'} RR</span>` : '';
 
   if (!isValid) {
     const missing = data.missing || [];
+    const title = data.status === 'ERROR' ? 'No Data' : 'No Valid Setup';
     container.innerHTML = `
       <div class="setup-card no-trade">
         <div class="no-trade-msg">
           <div class="icon">⊘</div>
-          <h3>No Valid Setup</h3>
-          <p style="font-size:12px;color:var(--text-muted);max-width:300px;margin:0 auto">${data.message || 'Confluence requirements not met.'}</p>
-          ${missing.length ? `<div class="missing-list">${missing.map(m=>`<span class="missing-chip">${m}</span>`).join('')}</div>` : ''}
+          <h3>${title}</h3>
+          <p style="font-size:12px;color:var(--text-muted);max-width:340px;margin:0 auto">${esc(data.message || 'Rules not met.')}</p>
+          ${missing.length ? `<div class="missing-list">${missing.map(m=>`<span class="missing-chip">${esc(m)}</span>`).join('')}</div>` : ''}
         </div>
       </div>`;
     return;
   }
-
   const scoreColor = score>=90 ? '#a67cff' : score>=80 ? '#00e5a0' : '#3d9fff';
-  const confs = data.confluences || [];
-  const miss  = data.missing || [];
-
+  const state = data.trade_status === 'FILLED' ? 'IN TRADE' : 'LIMIT PENDING';
   container.innerHTML = `
     <div class="setup-card ${isBuy?'':'sell'}">
       <div class="setup-header">
         <div>
-          <div class="setup-symbol">${data.symbol}</div>
-          <div style="color:var(--text-muted);font-size:12px;margin-top:2px;font-family:var(--font-mono)">${data.timestamp?.substring(0,19).replace('T',' ')} UTC</div>
+          <div class="setup-symbol">${esc(data.symbol)}</div>
+          <div style="color:var(--text-muted);font-size:12px;margin-top:2px;font-family:var(--font-mono)">${state} · last candle ${esc((data.timestamp||'').substring(0,16).replace('T',' '))} UTC</div>
         </div>
         <span class="setup-badge ${isBuy?'badge-buy':'badge-sell'}">${isBuy?'▲ BUY':'▼ SELL'}</span>
       </div>
@@ -791,120 +777,111 @@ function renderSetupCard(data) {
         </div>
         <div class="qm-track"><div class="qm-fill" style="width:${score}%;background:${scoreColor}"></div></div>
       </div>
-      <div class="confluences-grid">
-        ${confs.map(c=>`<span class="conf-chip">✓ ${c}</span>`).join('')}
-        ${miss.map(m=>`<span class="conf-chip missing">✗ ${m}</span>`).join('')}
-      </div>
+      <div class="confluences-grid">${(data.confluences||[]).map(c=>`<span class="conf-chip">✓ ${esc(c)}</span>`).join('')}</div>
     </div>`;
 }
 
-// ── Render confluence map ──────────────────────────────────────────────────
+// ── Rule checklist ─────────────────────────────────────────────────────────
 function renderConfMap(data) {
-  const map = document.getElementById('confMap');
-  const scoreEl = document.getElementById('confScore');
-  const score = data.quality_score || data.confluence_score || 0;
-  scoreEl.textContent = `${score}/100`;
-
-  const items = [
-    {label:'Daily Bias',     ok: data.daily_bias !== 'NEUTRAL',   val: data.daily_bias},
-    {label:'H4 Bias',        ok: data.h4_bias !== 'NEUTRAL',      val: data.h4_bias},
-    {label:'H1 Structure',   ok: data.h1_structure !== 'RANGING', val: data.h1_structure},
-    {label:'Liquidity Sweep',ok: data.has_sweep,    val: data.has_sweep?'YES':'NO'},
-    {label:'M15 BOS',        ok: data.has_bos,      val: data.has_bos?'YES':'NO'},
-    {label:'Order Block',    ok: data.has_ob,       val: data.has_ob?'FOUND':'NONE'},
-    {label:'FVG Present',    ok: data.has_fvg,      val: data.has_fvg?'YES':'NO'},
-    {label:'ADX Strength',   ok: (data.adx||0)>=22, val: data.adx?.toFixed(1)},
-    {label:'RSI Zone',       ok: true,              val: data.rsi?.toFixed(1)},
-    {label:'Session',        ok: data.session!=='Off-session', val: data.session},
+  const steps = (data.analysis_context && data.analysis_context.checklist) || [];
+  document.getElementById('confScore').textContent = `${data.quality_score || 0}/100`;
+  const extra = [
+    {name: 'H1 ADX', ok: (data.adx||0) >= 20, detail: data.adx != null ? Number(data.adx).toFixed(1) : ''},
+    {name: 'H1 RSI', ok: true, detail: data.rsi != null ? Number(data.rsi).toFixed(1) : ''},
+    {name: 'Price', ok: true, detail: data.latest_price != null ? Number(data.latest_price).toPrecision(6) : ''},
   ];
-
-  map.innerHTML = items.map(item => `
+  document.getElementById('confMap').innerHTML = steps.concat(extra).map(item => `
     <div class="conf-row">
       <div class="conf-icon ${item.ok?'conf-ok':'conf-fail'}">${item.ok?'✓':'✗'}</div>
-      <span class="conf-name">${item.label}</span>
-      <span class="conf-val">${item.val||'–'}</span>
+      <span class="conf-name">${esc(item.name)}</span>
+      <span class="conf-val">${esc(item.detail || (item.ok ? 'OK' : '–'))}</span>
     </div>`).join('');
 }
 
-// ── Render performance ─────────────────────────────────────────────────────
-function renderPerformance(data) {
-  const grid = document.getElementById('perfGrid');
-  const wr = data.win_rate_pct || 0;
-  const wrColor = wr>=70?'var(--accent-green)':wr>=50?'var(--accent-yellow)':'var(--accent-red)';
-  grid.innerHTML = `
-    <div class="perf-stat"><div class="perf-stat-val" style="color:${wrColor}">${wr}%</div><div class="perf-stat-label">Win Rate</div></div>
-    <div class="perf-stat"><div class="perf-stat-val" style="color:var(--accent-blue)">${data.total_trades||0}</div><div class="perf-stat-label">Trades</div></div>
-    <div class="perf-stat"><div class="perf-stat-val" style="color:var(--accent-purple)">${data.profit_factor||'–'}</div><div class="perf-stat-label">P. Factor</div></div>
-    <div class="perf-stat"><div class="perf-stat-val" style="color:var(--accent-yellow)">${data.current_streak||0}</div><div class="perf-stat-label">Streak</div></div>`;
+// ── Performance (R after costs, from the scanner's own trades) ─────────────
+function renderPerformance(d) {
+  const exp = d.expectancy_r || 0;
+  const expColor = exp > 0 ? 'var(--accent-green)' : exp < 0 ? 'var(--accent-red)' : 'var(--text-muted)';
+  document.getElementById('perfGrid').innerHTML = `
+    <div class="perf-stat"><div class="perf-stat-val" style="color:var(--accent-blue)">${d.win_rate || 0}%</div><div class="perf-stat-label">Win Rate</div></div>
+    <div class="perf-stat"><div class="perf-stat-val" style="color:var(--accent-blue)">${d.closed_trades || 0}</div><div class="perf-stat-label">Closed Trades</div></div>
+    <div class="perf-stat"><div class="perf-stat-val" style="color:${expColor}">${fmtR(exp)}</div><div class="perf-stat-label">Avg per Trade</div></div>
+    <div class="perf-stat"><div class="perf-stat-val" style="color:${expColor}">${fmtR(d.total_r || 0)}</div><div class="perf-stat-label">Total</div></div>`;
 }
 
-// ── Render journal ─────────────────────────────────────────────────────────
 function renderJournal(entries) {
   const feed = document.getElementById('journalFeed');
-  if (!entries.length) { feed.innerHTML = '<div style="color:var(--text-muted);font-size:12px">No entries yet.</div>'; return; }
+  if (!entries.length) { feed.innerHTML = '<div style="color:var(--text-muted);font-size:12px">No trades yet.</div>'; return; }
   feed.innerHTML = entries.slice(-8).reverse().map(e => {
-    const oc = (e.outcome||'OPEN').toUpperCase();
-    const cls = oc==='WIN'?'je-win':oc==='LOSS'?'je-loss':'je-open';
+    const oc = (e.outcome || 'OPEN').toUpperCase();
+    const cls = oc==='WIN' ? 'je-win' : oc==='LOSS' ? 'je-loss' : 'je-open';
+    const label = oc === 'WIN' || oc === 'LOSS' || oc === 'BE' ? `${oc} ${fmtR(e.rr_achieved)}` : (e.status || oc);
     return `<div class="journal-entry">
-      <span class="je-symbol">${e.symbol||e.pair||'?'}</span>
-      <span style="color:var(--text-muted);font-size:11px">${(e.bias||'?').toUpperCase()}</span>
-      <span class="je-time">${(e.timestamp||e.logged_at||'').substring(5,16)}</span>
-      <span class="je-outcome ${cls}">${oc}</span>
+      <span class="je-symbol">${esc(e.symbol)}</span>
+      <span style="color:var(--text-muted);font-size:11px">${esc((e.bias||'?').toUpperCase())}</span>
+      <span class="je-time">${esc((e.timestamp||'').substring(5,16).replace('T',' '))}</span>
+      <span class="je-outcome ${cls}">${esc(label)}</span>
     </div>`;
   }).join('');
 }
 
-// ── Render alerts ──────────────────────────────────────────────────────────
 function renderAlerts(alerts) {
   const feed = document.getElementById('alertFeed');
-  if (!alerts.length) { feed.innerHTML = '<div style="color:var(--text-muted);font-size:12px">No alerts yet.</div>'; return; }
-  feed.innerHTML = alerts.slice(-6).reverse().map(a => {
-    const isBuy = (a.bias||'').toUpperCase()==='BUY';
-    const color = isBuy ? 'var(--accent-green)' : 'var(--accent-red)';
+  const shown = alerts.filter(a => a.type !== 'SUMMARY' && a.type !== 'STARTUP');
+  if (!shown.length) { feed.innerHTML = '<div style="color:var(--text-muted);font-size:12px">No alerts yet.</div>'; return; }
+  feed.innerHTML = shown.slice(-6).reverse().map(a => {
+    const isBuy = (a.bias || '').toUpperCase() === 'BUY';
+    const color = a.type === 'LOSS' ? 'var(--accent-red)' : a.type === 'WIN' ? 'var(--accent-green)'
+                : isBuy ? 'var(--accent-green)' : 'var(--accent-red)';
+    const what = a.type === 'SIGNAL' ? `${esc(a.bias)} @ ${a.entry}` : esc(a.type);
     return `<div class="alert-item">
       <div class="alert-dot" style="background:${color}"></div>
-      <div class="alert-text"><strong style="color:${color}">${a.pair} ${a.bias}</strong> Entry: ${a.entry}</div>
-      <span class="alert-time">${(a.timestamp||'').substring(11,16)}</span>
+      <div class="alert-text"><strong style="color:${color}">${esc(a.pair)}</strong> ${what}${a.sent ? '' : ' <span style="color:var(--text-muted)">(not sent)</span>'}</div>
+      <span class="alert-time">${esc((a.timestamp||'').substring(11,16))}</span>
     </div>`;
   }).join('');
 }
 
-// ── Main fetch ─────────────────────────────────────────────────────────────
+// ── Data loading ───────────────────────────────────────────────────────────
 async function fetchData(symbol) {
   const source = document.getElementById('sourceSelect').value;
-  const [analysisRes, confRes] = await Promise.all([
-    fetch(`/data?symbol=${symbol}&source=${source}`).then(r=>r.json()),
-    fetch(`/confluence?symbol=${symbol}&source=${source}`).then(r=>r.json()),
-  ]);
-  renderSetupCard(analysisRes);
-  renderConfMap(confRes);
-  return analysisRes;
+  const row = (watchlistRows[symbol]) || null;
+  // the scanner's snapshot is instant; only ask for a fresh analysis if the scanner has no row
+  const data = row || await fetch(`/data?symbol=${symbol}&source=${source}`).then(r => r.json());
+  renderSetupCard(data);
+  renderConfMap(data);
+  return data;
 }
 
+let watchlistRows = {};
 async function fetchWatchlist() {
-  const source = document.getElementById('sourceSelect').value;
-  const res = await fetch(`/watchlist?source=${source}`).then(r=>r.json());
-  const items = res.watchlist || [];
-  items.forEach(item => { if (item.symbol) updateSidebarItem(item.symbol, item); });
-  const cap = res.daily_setups_fired || 0;
-  document.getElementById('dailyCap').textContent = `${cap}/5 setups`;
+  const res = await fetch('/watchlist').then(r => r.json()).catch(() => ({symbols: []}));
+  const items = res.symbols || [];
+  watchlistRows = Object.fromEntries(items.map(i => [i.symbol, i]));
+  if (items.length) {
+    const ordered = items.map(i => i.symbol);
+    if (ordered.join() !== PAIRS.join()) { PAIRS = ordered; buildSidebar(); }
+  }
+  items.forEach(item => updateSidebarItem(item.symbol, item));
+  const active = items.filter(i => i.status === 'VALID_TRADE').length;
+  const status = await fetch('/status').then(r => r.json()).catch(() => ({}));
+  const st = (status.scanner_health || {}).status || 'idle';
+  const capEl = document.getElementById('dailyCap');
+  capEl.textContent = `${active} active · scanner ${st}`;
+  capEl.style.color = st === 'healthy' ? 'var(--accent-green)' : 'var(--accent-yellow)';
   return items;
 }
 
 async function fetchPerformance() {
-  const res = await fetch('/performance').then(r=>r.json()).catch(()=>({}));
-  renderPerformance(res);
+  renderPerformance(await fetch('/performance').then(r => r.json()).catch(() => ({})));
 }
-
 async function fetchJournal() {
-  const res = await fetch('/journal').then(r=>r.json()).catch(()=>({entries:[]}));
-  renderJournal(res.entries||[]);
+  const res = await fetch('/journal?limit=20').then(r => r.json()).catch(() => ({entries: []}));
+  renderJournal(res.entries || []);
 }
-
 async function fetchAlerts() {
-  // Try reading from /journal since alerts.json is internal
-  const res = await fetch('/journal?limit=20').then(r=>r.json()).catch(()=>({entries:[]}));
-  renderAlerts(res.entries||[]);
+  const res = await fetch('/alerts?limit=30').then(r => r.json()).catch(() => ({entries: []}));
+  renderAlerts(res.entries || []);
 }
 
 async function selectPair(symbol) {
@@ -913,83 +890,55 @@ async function selectPair(symbol) {
   const el = document.getElementById('pair-' + symbol);
   if (el) el.classList.add('active');
   loadChart(symbol);
-  document.getElementById('setupCardContainer').innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:center;gap:12px;padding:40px;color:var(--text-muted)">
-      <div class="spinner"></div>
-      <span class="loading-text">Analyzing ${symbol}...</span>
-    </div>`;
   await fetchData(symbol);
 }
 
 async function refreshData() {
-  await Promise.all([
-    fetchData(currentSymbol),
-    fetchWatchlist(),
-    fetchPerformance(),
-    fetchJournal(),
-    fetchAlerts(),
-  ]);
-  document.getElementById('lastUpdate').textContent =
-    new Date().toUTCString().substring(17, 25) + ' UTC';
+  await fetchWatchlist();
+  await Promise.all([fetchData(currentSymbol), fetchPerformance(), fetchJournal(), fetchAlerts()]);
+  document.getElementById('lastUpdate').textContent = new Date().toUTCString().substring(17, 25) + ' UTC';
 }
 
+// ── Backtest summary (from the last `python backtest.py` run) ──────────────
 async function runBacktest() {
-  const source = document.getElementById('sourceSelect').value;
-  document.getElementById('setupCardContainer').innerHTML = `
-    <div style="display:flex;align-items:center;justify-content:center;gap:12px;padding:40px;color:var(--text-muted)">
-      <div class="spinner"></div>
-      <span class="loading-text">Running backtest for ${currentSymbol}...</span>
-    </div>`;
-  const res = await fetch(`/backtest?symbol=${currentSymbol}&source=${source}&lookback_days=30`)
-    .then(r=>r.json()).catch(e=>({error:e.message}));
-  if (res.error) {
-    document.getElementById('setupCardContainer').innerHTML =
-      `<div class="setup-card no-trade"><div class="no-trade-msg"><div class="icon">⚠</div><h3>Backtest Error</h3><p>${res.error}</p></div></div>`;
+  const box = document.getElementById('setupCardContainer');
+  const res = await fetch('/backtest').then(r => r.json()).catch(e => ({message: e.message}));
+  if (!res.new) {
+    box.innerHTML = `<div class="setup-card no-trade"><div class="no-trade-msg"><div class="icon">⚠</div><h3>No backtest yet</h3><p>${esc(res.message || '')}</p></div></div>`;
     return;
   }
-  const wrColor = res.win_rate_pct>=70?'var(--accent-green)':res.win_rate_pct>=50?'var(--accent-yellow)':'var(--accent-red)';
-  document.getElementById('setupCardContainer').innerHTML = `
+  const n = res.new, o = res.legacy_v2;
+  const c = v => v > 0 ? 'var(--accent-green)' : v < 0 ? 'var(--accent-red)' : 'var(--text-muted)';
+  box.innerHTML = `
     <div class="setup-card">
       <div class="setup-header">
-        <div><div class="setup-symbol">${currentSymbol} Backtest</div><div style="color:var(--text-muted);font-size:12px;font-family:var(--font-mono)">Last ${res.lookback_days} days</div></div>
-        <span class="rr-badge">W:${res.wins} L:${res.losses}</span>
+        <div><div class="setup-symbol">Backtest – all symbols</div>
+        <div style="color:var(--text-muted);font-size:12px;font-family:var(--font-mono)">net of costs · honest fills</div></div>
+        <span class="rr-badge">W:${n.wins || 0} L:${n.losses || 0}</span>
       </div>
       <div class="setup-levels">
-        <div class="level-box"><div class="level-label">Win Rate</div><div class="level-value" style="color:${wrColor}">${res.win_rate_pct}%</div></div>
-        <div class="level-box"><div class="level-label">Total Trades</div><div class="level-value lv-entry">${res.total_trades}</div></div>
-        <div class="level-box"><div class="level-label">Skipped</div><div class="level-value" style="color:var(--text-muted)">${res.skipped_no_setup}</div></div>
+        <div class="level-box"><div class="level-label">Avg per Trade</div><div class="level-value" style="color:${c(n.expectancy_r)}">${fmtR(n.expectancy_r)}</div></div>
+        <div class="level-box"><div class="level-label">Filled Trades</div><div class="level-value lv-entry">${n.filled || 0}</div></div>
+        <div class="level-box"><div class="level-label">Max Drawdown</div><div class="level-value lv-sl">${fmtR(n.max_drawdown_r)}</div></div>
       </div>
       <div class="confluences-grid">
-        ${(res.trades||[]).slice(-5).map(t=>`
-          <span class="conf-chip ${t.outcome==='WIN'?'':'missing'}">${t.outcome==='WIN'?'✓':'✗'} ${t.bias} Score:${t.score}</span>
-        `).join('')}
+        <span class="conf-chip">Win rate ${n.win_rate_pct ?? '–'}%</span>
+        <span class="conf-chip">Profit factor ${n.profit_factor ?? '–'}</span>
+        <span class="conf-chip">P(edge &gt; 0) ${n.prob_expectancy_positive_pct ?? '–'}%</span>
+        ${o ? `<span class="conf-chip missing">Old v2: ${fmtR(o.expectancy_r)} per trade</span>` : ''}
       </div>
     </div>`;
 }
 
-// ── Init ──────────────────────────────────────────────────────────────────
 window.addEventListener('DOMContentLoaded', async () => {
   buildSidebar();
   loadChart(currentSymbol);
-
-  // Initial data load
   document.getElementById('setupCardContainer').innerHTML = `
     <div style="display:flex;align-items:center;justify-content:center;gap:12px;padding:40px;color:var(--text-muted)">
-      <div class="spinner"></div><span class="loading-text">Loading analysis...</span>
+      <div class="spinner"></div><span class="loading-text">Loading...</span>
     </div>`;
-
-  try {
-    await Promise.all([
-      fetchData(currentSymbol),
-      fetchWatchlist(),
-      fetchPerformance(),
-      fetchJournal(),
-    ]);
-    document.getElementById('lastUpdate').textContent =
-      new Date().toUTCString().substring(17, 25) + ' UTC';
-  } catch(e) {
-    console.error('Init error:', e);
-  }
+  try { await refreshData(); } catch (e) { console.error('Init error:', e); }
+  setInterval(() => refreshData().catch(() => {}), 60000);
 });
 </script>
 </body>
